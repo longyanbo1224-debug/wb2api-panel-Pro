@@ -657,3 +657,19 @@
      11  微标签（表格字段名、状态 chip）—— 下限，再小手机上不可读
 
    桌面端（>760px）不受这条约束，保持原样。 */
+
+/* ══ 导入账号：ZIP 那一行在窄屏换行 ════════════════════════════════════
+   「导出 ZIP / <input type=file> / 导入 ZIP / 回滚」原本挤在一个不换行的 .inline
+   里，手机上文件框被压成一小截——「未选择文件 选择文件」只显示出半句。
+   窄屏下把文件框提成独占一整行（order:-1，排到按钮上面），三个按钮并排放下。 */
+@media (max-width: 760px) {
+  #addTabImport .inline.zip-row { flex-wrap: wrap; row-gap: 8px; }
+  #addTabImport .inline.zip-row input[type=file] {
+    flex: 1 1 100%;
+    width: 100%;
+    min-width: 0;
+    order: -1;
+  }
+  #addTabImport .inline.zip-row button { flex: 1 1 auto; justify-content: center; }
+  #addTabImport input[type=file] { max-width: 100%; }
+}
