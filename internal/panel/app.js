@@ -24,7 +24,9 @@ let reqRangeState = null; // 请求记录的时间范围（用量页的见 trang
 const $ = id => document.getElementById(id);
 
 /* ── 主题 ─────────────────────────────────────────────────────────── */
-/* 两态翻转（浅/深），首次访问跟随系统偏好；点击总是切换可见外观，符合直觉。 */
+/* 三态循环（跟随系统 → 浅色 → 深色）：首次访问跟随系统偏好；点击一次切到下一个模式，
+   挂在写死的浅/深上时也能回到「跟随系统」。 */
+const THEME_MODES = ['auto', 'light', 'dark'];
 function effTheme() {
   return theme === 'auto' ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : theme;
 }
@@ -34,11 +36,14 @@ function applyTheme() {
   $('icoTheme').innerHTML = eff === 'light'
     ? '<circle cx="8" cy="8" r="3"/><path d="M8 1v2M8 13v2M1 8h2M13 8h2M3.2 3.2l1.4 1.4M11.4 11.4l1.4 1.4M12.8 3.2l-1.4 1.4M4.6 11.4l-1.4 1.4"/>'
     : '<path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z"/>';
-  $('btnTheme').title = eff === 'light' ? '切换到深色' : '切换到浅色';
+  const label = theme === 'auto' ? '跟随系统' : theme === 'light' ? '浅色' : '深色';
+  const next = THEME_MODES[(THEME_MODES.indexOf(theme) + 1) % THEME_MODES.length];
+  $('btnTheme').title = '当前：' + label + '（点击切换到 ' + (next === 'auto' ? '跟随系统' : next === 'light' ? '浅色' : '深色') + '）';
 }
 addEventListener('change', applyTheme);
 $('btnTheme').onclick = () => {
-  theme = effTheme() === 'light' ? 'dark' : 'light';
+  const cur = THEME_MODES.indexOf(theme) >= 0 ? theme : 'auto';
+  theme = THEME_MODES[(THEME_MODES.indexOf(cur) + 1) % THEME_MODES.length];
   localStorage.setItem(LS_THEME, theme);
   applyTheme();
 };
@@ -373,7 +378,7 @@ function go(v) {
   // 到期提醒卡片：默认可见，进页面即用 overview 快照渲染（零上游请求，随首页统计
   // 每轮刷新）。不再「打开账号池就打上游」——逐账号实时查在账号多时会卡死面板。
   // 完整逐包明细由卡片上的「检查」按钮显式触发（loadPackages/loadExpiry）。
-  if (v === 'taskscenter') reattachQueueView();
+  if (v === 'taskscenter') { reattachQueueView(); loadTaskHistory(); }
 }
 document.querySelectorAll('.nav a').forEach(a => a.onclick = e => { e.preventDefault(); go(a.dataset.view); history.replaceState(null, '', '#' + a.dataset.view); });
 /* 首次进入延到本轮脚本求值之后再 go()。
@@ -658,6 +663,36 @@ function applyMode(mode) {
   if (tasks && TASK_MODE_HIDE.includes(view)) go('accounts');
 }
 
+/* renderRestriction 11140 连坐全域暂停横幅：显示剩余秒数 + 一键解除。
+   元素懒创建（只有真的暂停时才出现在页面顶部），暂停结束自动隐藏。 */
+let restrictEl = null;
+function renderRestriction(d) {
+  const cn = d.restriction_cn_sec || 0, gl = d.restriction_global_sec || 0;
+  if (!restrictEl) {
+    restrictEl = document.createElement('div');
+    restrictEl.id = 'restrictBanner';
+    restrictEl.style.cssText = 'position:sticky;top:0;z-index:60;background:#8a1c1c;color:#fff;padding:8px 14px;display:none;gap:12px;align-items:center;justify-content:center;font-size:13px;';
+    document.body.prepend(restrictEl);
+  }
+  if (cn <= 0 && gl <= 0) {
+    restrictEl.style.display = 'none';
+    restrictEl.innerHTML = '';
+    return;
+  }
+  const parts = [];
+  if (cn > 0) parts.push('CN 剩余 ' + cn + ' 秒');
+  if (gl > 0) parts.push('Global 剩余 ' + gl + ' 秒');
+  restrictEl.style.display = 'flex';
+  restrictEl.innerHTML = '<b>11140 风控连坐：该域已暂停派发（' + esc(parts.join('；')) + '）</b>' +
+    '<button id="btnReleaseRestrict" class="xs" style="cursor:pointer">解除暂停</button>';
+  const b = $('btnReleaseRestrict');
+  if (b) b.onclick = async () => {
+    b.disabled = true;
+    try { await api('restriction/release', { method: 'POST' }); toast('已解除域暂停', 'ok'); loadOverview(true); }
+    catch (e) { toast(e.message, 'err'); } finally { b.disabled = false; }
+  };
+}
+
 async function loadOverview(quiet) {
   try {
     const d = await api('overview');
@@ -687,6 +722,7 @@ async function loadOverview(quiet) {
     $('subMeta').textContent = '运行 ' + (up >= 86400 ? Math.floor(up / 86400) + ' 天 ' : '') + Math.floor(up % 86400 / 3600) + ' 时 ' + Math.floor(up % 3600 / 60) + ' 分';
     renderAccounts(d.accounts || []);
     renderModelLocks(d.model_locks);
+    renderRestriction(d);
     // 到期卡片跟随首页统计同步刷新（用同一份响应里的按日批次，不额外发请求）。
     // 2 分钟内的实时明细最新且更全，保留；过期后由 state 快照接管，避免点过一次
     // 「检查」之后卡片永远停在那一刻的旧数据。
@@ -723,6 +759,9 @@ async function executeAccountAction(u, a) {
     } else if (a === 'revive') {
       await api('accounts/' + encodeURIComponent(u) + '/revive', { method: 'POST' });
       toast('已解冻', 'ok');
+    } else if (a === 'clear_cooldown') {
+      const r = await api('accounts/' + encodeURIComponent(u) + '/clear_cooldown', { method: 'POST', body: JSON.stringify({ model: '' }) });
+      toast('已清除模型冷却 ' + (r.cleared || 0) + ' 条', 'ok');
     } else if (a === 'disable') {
       await api('accounts/' + encodeURIComponent(u) + '/disable', { method: 'POST' });
       toast('已禁用', 'ok');
@@ -763,6 +802,7 @@ function openAccMore(uid, trigger) {
   }
   rows.push(s.disabled ? { a: 'revive', label: '解冻账号' } : { a: 'disable', label: '禁用账号' });
   rows.push({ a: 'remove', label: '移除账号', danger: true });
+  rows.push({ a: 'clear_cooldown', label: '清除模型冷却' });
   $('accMoreBody').innerHTML = rows.map(r =>
     '<button class="amore-row' + (r.danger ? ' danger' : '') + '" data-a="' + r.a +
     '" data-u="' + esc(uid) + '">' + esc(r.label) + '</button>').join('');
@@ -808,6 +848,25 @@ $('btnActivityAll').onclick = async () => {
   try { await api('activity_all', { method: 'POST' }); toast('活跃上报已开始，结果见日志', 'ok'); }
   catch (e) { toast(e.message, 'err'); }
 };
+
+/* 批量暂停 / 恢复选号：作用于「当前筛选」下的全部账号（逐个调单号接口，串行）。 */
+async function batchSetPause(pause) {
+  const list = (accLast || []).filter(accMatchFilter);
+  if (!list.length) { toast('当前筛选下没有账号', 'err'); return; }
+  const verb = pause ? '暂停选号' : '恢复选号';
+  if (!confirm('将对「当前筛选」下的 ' + list.length + ' 个账号执行：' + verb + '。确认继续？')) return;
+  let ok = 0, fail = 0;
+  for (const s of list) {
+    try {
+      await api('accounts/' + encodeURIComponent(s.uid) + (pause ? '/pause' : '/resume'), { method: 'POST' });
+      ok++;
+    } catch (e) { fail++; }
+  }
+  toast(verb + '完成：成功 ' + ok + '，失败 ' + fail, fail ? 'err' : 'ok');
+  loadOverview(true);
+}
+if ($('btnBatchPause')) $('btnBatchPause').onclick = () => batchSetPause(true);
+if ($('btnBatchResume')) $('btnBatchResume').onclick = () => batchSetPause(false);
 
 /* ── 模型 ─────────────────────────────────────────────────────────── */
 /* 实测上限标注：scripts/probe_max_tokens.py --panel-out 写入探测结果，
@@ -908,7 +967,7 @@ function mdRateValue(m) {
 
 // mdSearchText 参与关键字搜索的字段（ID / 展示名 / 厂商 / 描述 / 标签）。
 function mdSearchText(m) {
-  return [m.id, m.name, m.vendor, m.description, (m.tags || []).join(' ')]
+  return [m.id, m.name, m.vendor, m.description, m.paid_variant_of, (m.tags || []).join(' ')]
     .filter(Boolean).join(' ').toLowerCase();
 }
 
@@ -1021,6 +1080,7 @@ function mdRowHtml(m, pr) {
   // 能力徽标：默认模型 / 工具调用 / 视觉 / 纯推理（上游目录全字段透出，缺失不显示）
   const caps = [];
   if (m.is_default) caps.push('<span class="tag ok">默认</span>');
+  if (m.paid_variant_of) caps.push('<span class="tag warn" title="免费额度撞顶后的付费变体，对应免费模型 ' + esc(m.paid_variant_of) + '">付费变体</span>');
   if (m.supports_tool_call) caps.push('<span class="tag warn">工具</span>');
   if (m.supports_images) caps.push('<span class="tag warn">视觉</span>');
   if (m.supports_reasoning && !m.can_disable_thinking) caps.push('<span class="tag warn">思考常开</span>');
@@ -1456,6 +1516,7 @@ const CFG_MAP = {
   keepalive_hours: ['schedule', 'keepalive_hours'], keepalive_enabled: ['schedule', 'keepalive_enabled'],
   balance_refresh_enabled: ['schedule', 'balance_refresh_enabled'], balance_refresh_minutes: ['schedule', 'balance_refresh_minutes'],
   task_sweep_enabled: ['schedule', 'task_sweep_enabled'], task_sweep_minutes: ['schedule', 'task_sweep_minutes'],
+  makeup_cards_per_round: ['schedule', 'makeup_cards_per_round'],
   include_disabled_in_tasks: ['schedule', 'include_disabled_in_tasks'],
   max_in_flight: ['pool', 'max_in_flight'], max_in_flight_global: ['pool', 'max_in_flight_global'],
   breaker_threshold: ['pool', 'breaker_threshold'],
@@ -1463,6 +1524,12 @@ const CFG_MAP = {
   degrade_cooldown_max: ['pool', 'degrade_cooldown_max'],
   cost_explore_interval: ['pool', 'cost_explore_interval'],
   credit_floor: ['pool', 'credit_floor'],
+  reserve_credits: ['pool', 'reserve_credits'], reserve_credits_soft: ['pool', 'reserve_credits_soft'],
+  daily_credit_limit: ['pool', 'daily_credit_limit'], model_quota_skip_percent: ['pool', 'model_quota_skip_percent'],
+  min_dispatch_interval: ['pool', 'min_dispatch_interval'], min_dispatch_jitter: ['pool', 'min_dispatch_jitter'],
+  dispatch_max_wait: ['pool', 'dispatch_max_wait'],
+  restriction_hold_seconds: ['upstream', 'restriction_hold_seconds'],
+  models_routes: ['models', 'routes'],
   prefer_expiring: ['pool', 'prefer_expiring'], expiring_soon: ['pool', 'expiring_soon'],
   soft_rate: ['cooldown', 'soft_rate'], soft_rate_max: ['cooldown', 'soft_rate_max'],
   breaker_cooldown: ['pool', 'breaker_cooldown'], breaker_cooldown_max: ['pool', 'breaker_cooldown_max'],
@@ -1472,6 +1539,7 @@ const CFG_MAP = {
   idle_timeout_seconds: ['upstream', 'idle_timeout_seconds'], user_agent: ['upstream', 'user_agent'],
   prompt_mode: ['prompt', 'mode'], prompt_file: ['prompt', 'file'],
   sanitize_blacklist_fingerprints: ['features', 'sanitize_blacklist_fingerprints'],
+  narration_enabled: ['features', 'narration_enabled'],
   session_sticky_enabled: ['session_sticky', 'enabled'],
   request_client_info: ['logging', 'request_client_info'],
 };
@@ -1503,21 +1571,57 @@ async function loadConfig() {
     const f = $('cfgForm');
     for (const [name, path] of Object.entries(CFG_MAP)) {
       const el = f.elements[name];
-      if (!el) continue;
+      if (!el || name === 'models_routes') continue; // 路由表是「match => target」多行文本，单独回填
       const v = dig(cfgLoaded, path);
       if (el.type === 'checkbox') el.checked = !!v;
       else if (Array.isArray(v)) el.value = v.join(', ');
       else el.value = v == null ? (name.startsWith('strategy_') ? 'weighted_random' : '') : v;
     }
     markDurationFields(); // 回填后重置校验态（清掉残留红框；现值来自后端必然合法）
+    const rtEl = f.elements['models_routes'];
+    if (rtEl) rtEl.value = (((cfgLoaded.models || {}).routes) || [])
+      .map(rt => (rt.match || '') + ' => ' + (rt.target || '')).join('\n');
     $('cfgNote').textContent = '';
+    renderAccess(cfgLoaded);
   } catch (e) { toast('读取配置失败：' + e.message, 'err'); }
 }
+/* 客户端接入页：Base URL / API Key / 可复制的 curl。模型名取 /panel/api/models 的第一个。 */
+let accModelFetched = false;
+function renderAccess(cfg) {
+  if (!$('accBaseUrl')) return;
+  const base = location.origin + '/v1';
+  const key = (cfg && cfg.api_key) || '';
+  $('accBaseUrl').value = base;
+  const showCurl = model => {
+    const k = key || '<你的 API Key>';
+    const body = JSON.stringify({
+      model: model || 'cn:glm-5.2',
+      messages: [{ role: 'user', content: 'ping' }],
+      stream: true,
+    });
+    $('accCurl').textContent = 'curl ' + base + '/chat/completions \\\n' +
+      '  -H "Content-Type: application/json" \\\n' +
+      '  -H "Authorization: Bearer ' + k + '" \\\n' +
+      '  -d \'' + body + '\'';
+  };
+  if ($('accModel')) showCurl($('accModel').value);
+  if (!accModelFetched && $('accModel')) {
+    accModelFetched = true;
+    api('models').then(d => {
+      const m = (d.models || [])[0];
+      if (m && m.id) { $('accModel').value = m.id; showCurl(m.id); }
+    }).catch(() => {});
+  }
+}
+if ($('btnCopyCurl')) $('btnCopyCurl').onclick = () => {
+  copyText($('accCurl').textContent)
+    .then(() => toast('已复制 curl 命令', 'ok'), () => toast('复制失败', 'err'));
+};
 function collectConfig() {
   const f = $('cfgForm'), out = {};
   for (const [name, path] of Object.entries(CFG_MAP)) {
     const el = f.elements[name];
-    if (!el) continue;
+    if (!el || name === 'models_routes') continue; // 路由表单独按行解析，见下
     let v;
     if (el.type === 'checkbox') v = el.checked;
     else if (el.type === 'number') { v = el.value.trim() === '' ? undefined : Number(el.value); }
@@ -1531,7 +1635,22 @@ function collectConfig() {
     }
     if (v !== undefined) put(out, path, v);
   }
+  const rtEl = f.elements['models_routes'];
+  if (rtEl) put(out, ['models', 'routes'], parseModelRoutes(rtEl.value).routes);
   return out;
+}
+/* models.routes 文本行 ⇄ 配置数组：每行「匹配模式 => 目标」，# 开头为注释。
+   返回非法行号便于提交前拦截（后端 normalizeModelRoutes 同样会拒）。 */
+function parseModelRoutes(text) {
+  const routes = [], bad = [];
+  (text || '').split(/\r?\n/).forEach((raw, i) => {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) return;
+    const m = line.match(/^(\S+)\s*(?:=>|->)\s*(\S+)$/);
+    if (!m) { bad.push(i + 1); return; }
+    routes.push({ match: m[1], target: m[2] });
+  });
+  return { routes, bad };
 }
 /* Go 时长字段即时校验：空 = 沿用现值（collectConfig 跳过发送）；非空必须是
    ParseDuration 语法（30m / 2h / 600s / 1h30m，可组合可带小数）。与后端
@@ -1539,7 +1658,8 @@ function collectConfig() {
    不再等到保存被拒。 */
 const DURATION_RE = /^(\d+(\.\d+)?(ns|us|µs|ms|s|m|h))+$/;
 const DURATION_FIELDS = ['soft_rate', 'soft_rate_max', 'breaker_cooldown', 'breaker_cooldown_max',
-  'degrade_cooldown', 'degrade_cooldown_max', 'cost_explore_interval', 'expiring_soon', 'ttl'];
+  'degrade_cooldown', 'degrade_cooldown_max', 'cost_explore_interval', 'expiring_soon', 'ttl',
+  'min_dispatch_interval', 'min_dispatch_jitter', 'dispatch_max_wait'];
 const DURATION_TIP = '格式应为 Go 时长：30m / 2h / 600s / 1h30m';
 function durationBad(name) {
   const el = $('cfgForm').elements[name];
@@ -1576,6 +1696,15 @@ $('cfgForm').onsubmit = async ev => {
     el.focus();
     toast('「' + (el.closest('.fld')?.querySelector('.lb')?.textContent || firstBad) + '」' + DURATION_TIP, 'err');
     return;
+  }
+  const rtEl = $('cfgForm').elements['models_routes'];
+  if (rtEl) {
+    const badLines = parseModelRoutes(rtEl.value).bad;
+    if (badLines.length) {
+      rtEl.focus();
+      toast('模型路由第 ' + badLines.slice(0, 3).join('、') + ' 行格式应为「匹配模式 => 目标」', 'err');
+      return;
+    }
   }
   const btn = $('btnCfgSave');
   btn.disabled = true; btn.textContent = '保存中…';
@@ -1808,6 +1937,75 @@ if ($('btnExportSave')) $('btnExportSave').onclick = () => {
   }
 };
 
+/* ── ZIP 导出 / 导入 / 整批回滚 ────────────────────────────────────── */
+function zipState(msg, cls) {
+  const el = $('zipState');
+  if (!el) return;
+  el.hidden = !msg;
+  el.className = 'state ' + (cls || '');
+  el.textContent = msg || '';
+}
+if ($('btnExportZip')) $('btnExportZip').onclick = async () => {
+  const btn = $('btnExportZip');
+  btn.disabled = true;
+  try {
+    const h = {};
+    const k = localStorage.getItem(LS_KEY);
+    if (k) h['Authorization'] = 'Bearer ' + k;
+    const r = await fetch('/panel/api/export/zip', { headers: h });
+    if (r.status === 401) { openKey(); throw new Error('密钥无效或未填写'); }
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const blob = await r.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'wb2api-accounts.zip';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    toast('ZIP 已开始下载', 'ok');
+  } catch (e) { toast('导出 ZIP 失败：' + e.message, 'err'); }
+  finally { btn.disabled = false; }
+};
+if ($('btnImportZip')) $('btnImportZip').onclick = async () => {
+  const f = $('zipFile') && $('zipFile').files[0];
+  if (!f) { toast('请先选择 ZIP 文件', 'err'); return; }
+  const btn = $('btnImportZip');
+  btn.disabled = true;
+  zipState('正在导入 ZIP（' + f.name + '）…', '');
+  try {
+    const fd = new FormData();
+    fd.append('file', f, f.name);
+    const h = {};
+    const k = localStorage.getItem(LS_KEY);
+    if (k) h['Authorization'] = 'Bearer ' + k;
+    const r = await fetch('/panel/api/import/zip', { method: 'POST', headers: h, body: fd });
+    if (r.status === 401) { openKey(); throw new Error('密钥无效或未填写'); }
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    zipState('导入完成：成功 ' + d.imported + '，跳过 ' + d.skipped + '（批次 ' + d.batch + '，可回滚）', 'ok');
+    toast('ZIP 导入完成：成功 ' + d.imported + '，跳过 ' + d.skipped, 'ok');
+    loadOverview(true);
+  } catch (e) {
+    zipState('导入失败：' + e.message, 'err');
+    toast('ZIP 导入失败：' + e.message, 'err');
+  } finally { btn.disabled = false; }
+};
+if ($('btnRollbackZip')) $('btnRollbackZip').onclick = async () => {
+  if (!confirm('回滚上一次 ZIP 导入：恢复导入前的凭证快照，并移除该次新增的账号。确认继续？')) return;
+  const btn = $('btnRollbackZip');
+  btn.disabled = true;
+  try {
+    const d = await api('import/rollback', { method: 'POST' });
+    zipState('已回滚：恢复 ' + d.restored + ' 个凭证，移除 ' + d.removed + ' 个新增账号', 'ok');
+    toast('已回滚 ZIP 导入', 'ok');
+    loadOverview(true);
+  } catch (e) {
+    zipState('回滚失败：' + e.message, 'err');
+    toast('回滚失败：' + e.message, 'err');
+  } finally { btn.disabled = false; }
+};
+
 /* ── 顶部动作 ─────────────────────────────────────────────────────── */
 $('btnAdd').onclick = openAdd;
 $('btnRefresh').onclick = async () => {
@@ -2031,6 +2229,7 @@ const AUTO_TASKS = {
   'RichMeow_Chat': '桌面指纹事件链上报（已验证可点亮）',
   'Buddy_App': '上报「进入 Buddy 应用」事件链（已验证可点亮）',
   'Buddy_App_QQ': '上报「进入企鹅教师助手」事件链（已验证可点亮）',
+  'Buddy_APP_Click': '上报「发现应用」进入 Buddy 应用事件链（同 Buddy_App 判据）',
   'automation_1': '上报「定时任务创建」事件（已验证可点亮）',
   'Library_read': '上报「读资料库介绍」事件（已验证可点亮）',
   'template_5': '上报「使用模板创建任务」事件组 ×5（三账号实测点亮）',
@@ -2687,6 +2886,40 @@ function reattachQueueView() {
   })();
 }
 
+/* ── 任务历史（结构化任务执行留痕）──────────────────────────────────── */
+async function loadTaskHistory() {
+  if (!$('thBody')) return;
+  const q = new URLSearchParams();
+  const uid = $('thUid') ? $('thUid').value.trim() : '';
+  const task = $('thTask') ? $('thTask').value.trim() : '';
+  if (uid) q.set('uid', uid);
+  if (task) q.set('task', task);
+  q.set('limit', '200');
+  try {
+    const d = await api('task_history?' + q.toString());
+    const items = d.items || [];
+    if ($('thNote')) $('thNote').textContent = d.error ? ('读取异常：' + d.error) : (items.length + ' 条');
+    $('thBody').innerHTML = items.length
+      ? items.map(e => {
+          const ts = String(e.ts || '').replace('T', ' ').slice(0, 19);
+          const who = (e.nickname || e.uid || '');
+          const st = e.ok
+            ? '<span class="tag ok">成功</span>'
+            : '<span class="tag bad">失败</span>';
+          return '<tr><td>' + esc(ts) + '</td><td title="' + esc(e.uid || '') + '">' + esc(who) +
+            '</td><td>' + esc(e.realm || '') + '</td><td>' + esc(e.task || '') +
+            '</td><td>' + esc(e.trigger || '') + '</td><td>' + st + (e.status ? ' ' + esc(e.status) : '') +
+            '</td><td>' + esc(e.note || '') + '</td></tr>';
+        }).join('')
+      : '<tr><td colspan="7" class="note">没有匹配的记录</td></tr>';
+  } catch (e) {
+    $('thBody').innerHTML = '<tr><td colspan="7" class="note">读取失败：' + esc(e.message) + '</td></tr>';
+  }
+}
+if ($('btnTaskHist')) $('btnTaskHist').onclick = loadTaskHistory;
+if ($('thUid')) $('thUid').onkeydown = ev => { if (ev.key === 'Enter') { ev.preventDefault(); loadTaskHistory(); } };
+if ($('thTask')) $('thTask').onkeydown = ev => { if (ev.key === 'Enter') { ev.preventDefault(); loadTaskHistory(); } };
+
 /* ── 用量 ─────────────────────────────────────────────────────────── */
 /* 图表用原生 SVG 手绘：面板是 go:embed 单文件、无构建步骤，引入图表库
    就得带上打包器，得不偿失。这里只需要堆叠柱状图，二十行足够。 */
@@ -2790,6 +3023,7 @@ const US_DIMS = {
   account: { key: 'by_account', title: '账号', withRealm: true, withPerf: true, span: 10 },
   model: { key: 'by_model', title: '模型', withRealm: false, withPerf: false, span: 7 },
   realm: { key: 'by_realm', title: 'realm', withRealm: false, withPerf: false, span: 7 },
+  conversation: { key: 'by_conversation', title: '会话', withRealm: false, withPerf: false, span: 10 },
 };
 
 // usSortRows 按当前排序字段降序（默认合计 Token，最大者最相关）。
@@ -2824,7 +3058,7 @@ function usTabsHtml(dims, active, counts) {
   }).join('');
 }
 
-const US_DIM_TABS = [['account', '按账号'], ['model', '按模型'], ['realm', '按域']];
+const US_DIM_TABS = [['account', '按账号'], ['model', '按模型'], ['realm', '按域'], ['conversation', '按会话']];
 
 function renderUsageDim() {
   const d = usageData || {};
@@ -2834,7 +3068,35 @@ function renderUsageDim() {
     account: (d.by_account || []).length,
     model: (d.by_model || []).length,
     realm: (d.by_realm || []).length,
+    conversation: (d.by_conversation || []).length,
   });
+  if (usDim === 'conversation') {
+    // 会话维度展示成本归集：会话 id、账号/模型、token、积分与起止时间。
+    $('usDimHead').innerHTML = '<tr><th class="mark" aria-hidden="true"></th><th>会话</th>' +
+      '<th>账号 / 模型</th><th class="num">请求</th><th class="num">失败</th>' +
+      '<th class="num">Prompt</th><th class="num">Completion</th><th class="num">合计</th>' +
+      '<th class="num">扣除积分</th><th>最近活动</th></tr>';
+    $('usDimBody').innerHTML = rows.map(x => {
+      const models = (x.models || []).join(', ');
+      const who = (x.nickname || String(x.uid || '').slice(0, 8)) + (models ? ' · ' + models : '');
+      return '<tr>' +
+        '<td class="mark" aria-hidden="true"></td>' +
+        '<td><span class="mono">' + esc(String(x.key || '').slice(0, 32)) + '</span>' +
+          (x.first_seen ? '<div class="note">' + esc(x.first_seen) + '</div>' : '') + '</td>' +
+        '<td>' + esc(who) + '</td>' +
+        '<td class="num">' + fmtTok(x.requests) + '</td>' +
+        '<td class="num">' + (x.errors ? '<span style="color:var(--warn)">' + fmtTok(x.errors) + '</span>' : '—') + '</td>' +
+        '<td class="num">' + fmtTok(x.prompt_tokens) + '</td>' +
+        '<td class="num">' + fmtTok(x.completion_tokens) + '</td>' +
+        '<td class="num">' + fmtTok(x.total_tokens) +
+          usMixBar(x.prompt_tokens, x.completion_tokens, x.total_tokens) + '</td>' +
+        '<td class="num">' + (Number(x.credit_samples || 0) ? fmtCredit(x.credits) : '—') + '</td>' +
+        '<td class="num">' + esc(x.last_seen || '—') + '</td>' +
+        '</tr>';
+    }).join('') || '<tr><td colspan="10" class="empty">暂无会话成本记录</td></tr>';
+    $('usDimNote').textContent = rows.length + ' 个会话 · 按窗口内累计，含失败请求的 token 0 记录';
+    return;
+  }
   $('usDimHead').innerHTML = usDimHead(usDim);
   $('usDimBody').innerHTML = rows.map(x => {
     const isAcct = usDim === 'account';

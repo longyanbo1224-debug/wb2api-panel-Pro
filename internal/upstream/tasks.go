@@ -17,12 +17,77 @@ package upstream
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
+	"sync"
+	"time"
 
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/auth"
 )
+
+// taskListRetryDelays 任务列表只读 GET 撞上游 429（ErrSoftRate）时的退避序列。
+// 上游限流是 IP 级短窗口：2026-12-16 实测面板「一键完成」对 30 个注册动作逐个
+// 查任务列表，约 11 记后即连续 429 Too Many Requests、几十秒内自愈。列表查询
+// 是幂等只读操作，退避后重试安全；写操作（accept/claim）不做自动重试。
+// 测试可将本变量置 nil 或调小延迟。
+var taskListRetryDelays = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second}
+
+// taskListMinGap 任务列表 GET 的全局最小间隔（同一进程共享）：多账号并发扫描 /
+// 清扫 / 定时补领时把请求摊平，避免瞬时打满上游 IP 限流。0 表示关闭节流（测试用）。
+var taskListMinGap = 600 * time.Millisecond
+
+// taskListGate 任务列表请求的串行闸门：记录上次放行时刻，保证相邻请求至少间隔
+// taskListMinGap。对所有 *Client 共享（包级），面板与调度器同一进程内的扫描
+// 并发也会被摊平。
+var taskListGate struct {
+	mu   sync.Mutex
+	last time.Time
+}
+
+// taskListPace 等待到距上次任务列表请求满 taskListMinGap。
+func taskListPace() {
+	if taskListMinGap <= 0 {
+		return
+	}
+	taskListGate.mu.Lock()
+	defer taskListGate.mu.Unlock()
+	if wait := taskListMinGap - time.Since(taskListGate.last); wait > 0 {
+		time.Sleep(wait)
+	}
+	taskListGate.last = time.Now()
+}
+
+// isSoftRateError 报告 err 是否为上游限流（ErrSoftRate）。
+func isSoftRateError(err error) bool {
+	var ue *Error
+	return errors.As(err, &ue) && ue.Kind == ErrSoftRate
+}
+
+// listTasksWithRetry 拉取任务列表（mp=true 带小程序口径头）：每次请求前过全局
+// 节流闸门，撞 429 按 taskListRetryDelays 退避重试；其它错误直接返回。
+func (c *Client) listTasksWithRetry(a *auth.Auth, mp bool) ([]Task, error) {
+	for attempt := 0; ; attempt++ {
+		taskListPace()
+		var (
+			data json.RawMessage
+			err  error
+		)
+		if mp {
+			data, err = c.growthJSONMP(a, http.MethodGet, tasksListPath, nil)
+		} else {
+			data, err = c.growthJSON(a, http.MethodGet, tasksListPath, nil)
+		}
+		if err == nil {
+			return parseGrowthTasks(data)
+		}
+		if attempt >= len(taskListRetryDelays) || !isSoftRateError(err) {
+			return nil, err
+		}
+		time.Sleep(taskListRetryDelays[attempt])
+	}
+}
 
 // growth 域任务路径（与 scripts/task_common.py 对齐）。
 const (
@@ -62,11 +127,7 @@ type Task struct {
 // 响应形如 data.tasks[]，元素字段随任务类型变化（progress 可能是 {current,target} 或平铺），
 // 这里做宽松解析：两种形状都尝试。
 func (c *Client) ListTasks(a *auth.Auth) ([]Task, error) {
-	data, err := c.growthJSON(a, http.MethodGet, tasksListPath, nil)
-	if err != nil {
-		return nil, err
-	}
-	return parseGrowthTasks(data)
+	return c.listTasksWithRetry(a, false)
 }
 
 // ListTasksMP 拉取小程序口径的任务列表（X-Client-Platform: miniprogram）。
@@ -76,11 +137,7 @@ func (c *Client) ListTasks(a *auth.Auth) ([]Task, error) {
 // （含 RichMeow/Model_chat 等常规任务 + wb_wechat_oa_subscribe_task 等 mp 专属），
 // 合并时调用方须按 task_code 去重。
 func (c *Client) ListTasksMP(a *auth.Auth) ([]Task, error) {
-	data, err := c.growthJSONMP(a, http.MethodGet, tasksListPath, nil)
-	if err != nil {
-		return nil, err
-	}
-	return parseGrowthTasks(data)
+	return c.listTasksWithRetry(a, true)
 }
 
 // growthJSONMP 发 growth 域请求（小程序口径：叠加 X-Client-Platform: miniprogram）

@@ -207,11 +207,17 @@ func (p *Pool) NoteSuccess(uid string) {
 // （ReenableIfCredits/SetCreditsDetailed 以 authoritative 余额重置），扣减只是
 // 两次签到之间的内插估计；credit=0（免费请求）不动余额。
 func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
-	if uid == "" || model == "" || tokens <= 0 {
+	if uid == "" || model == "" {
+		return
+	}
+	if tokens <= 0 && credit <= 0 {
 		return
 	}
 	// 单价按每千 token 归一，消除请求长度差异。
-	per1k := credit / float64(tokens) * 1000
+	var per1k float64
+	if tokens > 0 {
+		per1k = credit / float64(tokens) * 1000
+	}
 	if per1k < 0 {
 		per1k = 0
 	}
@@ -222,6 +228,8 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 		return
 	}
 	if credit > 0 {
+		// 每日积分预算：当日累计实扣（与余额内插同源，跨自然日自动清零）。
+		p.noteDailySpendLocked(e, credit, time.Now())
 		d := int64(credit + 0.5) // 四舍五入
 		if d > e.credits {
 			d = e.credits // 钳 0：扣穿（对账延迟/消费早于记账）不产生负余额
@@ -235,6 +243,10 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 			}
 		}
 		p.deductExpiryLocked(e, d)
+	}
+	if tokens <= 0 {
+		p.dirty.Store(true)
+		return // 无 token 数：单价账本记不了（会污染），只累计已扣积分
 	}
 	if e.modelCost == nil {
 		e.modelCost = make(map[string]modelCostEntry)
@@ -442,6 +454,14 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
 			logfmt.Label(e.a.UID, e.a.Nickname), model, e.credits, p.creditFloor)
 		return nil
 	}
+	// 保留积分（粘性续期 = continuation）：按**硬线**判——软线只拦新会话，
+	// 早已绑在这个号上的会话烧到硬线才让路（前缀缓存是账号级的）。
+	if p.reserveBlocked(e, p.modelFreeOf(e, model), true) {
+		return nil
+	}
+	if p.dailyCapped(e, now) {
+		return nil
+	}
 	if p.inFlightFull(e) {
 		return nil
 	}
@@ -621,6 +641,12 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		InFlight:                 int(e.inFlight.Load()),
 		BreakerFails:             e.fails,
 		BreakerUntil:             e.breakerUntil,
+		// 保留积分 / 每日积分预算 / 延迟 EWMA 观测（零值省略）。
+		ReserveBlocked:    p.reserveBlocked(e, false, false),
+		DailyCreditSpent:  e.dailySpentOn(now.Format("2006-01-02")),
+		DailyCreditLimit:  p.dailyCreditLimit,
+		DailyCreditCapped: p.dailyCapped(e, now),
+		LatencyMs:         int64(e.latencyEWMA),
 	}
 	// reason 仅在冷却/禁用中透出（issue #171）：软冷却按 until 到期恢复，
 	// 但 until/coolKind/reason 字段按设计不主动清理（NoteSuccess 注释：

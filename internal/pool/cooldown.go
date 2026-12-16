@@ -4,10 +4,13 @@
 package pool
 
 import (
+	"fmt"
 	"log"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/logfmt"
 )
 
 func (p *Pool) SetCredits(uid string, credits, total int64) {
@@ -364,6 +367,39 @@ func (p *Pool) BlockModelClear(uid, model string) {
 	p.dirty.Store(true)
 }
 
+// ClearModelCooldown 人工按模型清除某账号的模型级冷却。
+//
+// model 为空 = 清掉该账号全部模型冷却条目；否则只清指定模型。与 BlockModelClear
+// 的差别：这里不挑原因（11102/11158/窗口额度/6004 全会清），属运维口径无条件恢复，
+// 由面板手动触发。返回本次清掉的条目数。
+func (p *Pool) ClearModelCooldown(uid, model string) int {
+	if uid == "" {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok || len(e.modelCooldowns) == 0 {
+		return 0
+	}
+	if model == "" {
+		n := len(e.modelCooldowns)
+		e.modelCooldowns = nil
+		p.dirty.Store(true)
+		return n
+	}
+	model = strings.TrimSpace(model)
+	if _, exists := e.modelCooldowns[model]; !exists {
+		return 0
+	}
+	delete(e.modelCooldowns, model)
+	if len(e.modelCooldowns) == 0 {
+		e.modelCooldowns = nil
+	}
+	p.dirty.Store(true)
+	return 1
+}
+
 // ModelBlockStatus 描述某模型在全池范围内因模型级冷却而不可选的情况。
 type ModelBlockStatus struct {
 	Blocked bool      // true = 每个非禁用账号都对该模型处于冷却中
@@ -560,3 +596,58 @@ func nextDay4AM(now time.Time) time.Time {
 // 任务每 5 分钟到达这里，全清会把限流冷却实际寿命压到一个刷新周期内）。
 // 注意：不碰熔断器——熔断到期（breakerUntil 过期）或下次 chat 成功（NoteSuccess）才恢复。
 // reviveCoolingLocked 已迁至 transition.go（状态机迁移唯一权威实现）。
+
+// QuotaWindowReasonPrefix 是「按上游窗口百分比主动停车」写进 modelCooldowns 的
+// Reason 前缀。服务端据此把「全池该模型都被它挡住」判成额度类而非普通模型阻塞。
+const QuotaWindowReasonPrefix = "quota window "
+
+// NoteModelQuota 上游 usage.quota 报来该 (账号, 模型) 24h 窗口已用 percent、窗口在
+// resetAt 结束；达到 pool.model_quota_skip_percent 就把这个组合停车到 resetAt。
+//
+// 与 6004 共用同一张模型冷却表：选号跳过、面板可见、到点自动恢复，差别只是
+// 「不用先撞一次墙」——上游把百分比放在每条响应的 usage 里，撞墙前就能避开。
+func (p *Pool) NoteModelQuota(uid, model string, percent int, resetAt time.Time) {
+	if uid == "" || model == "" || percent <= 0 || resetAt.IsZero() {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.modelQuotaSkipPercent <= 0 || percent < p.modelQuotaSkipPercent {
+		return
+	}
+	now := time.Now()
+	if !resetAt.After(now) {
+		return // 窗口已经结束：下一条响应会给出新的百分比
+	}
+	e, ok := p.byUID[uid]
+	if !ok {
+		return
+	}
+	if old, ok := e.modelCooldowns[model]; ok && !old.AuditOnly && old.Until.After(resetAt) {
+		return // 已有更晚的截止（6004 原文会比我们先到）：保留它，不缩短
+	}
+	if e.modelCooldowns == nil {
+		e.modelCooldowns = map[string]modelCooldown{}
+	}
+	e.modelCooldowns[model] = modelCooldown{
+		Until:   resetAt,
+		ResetAt: resetAt,
+		Reason:  fmt.Sprintf("%s%d%% used", QuotaWindowReasonPrefix, percent),
+	}
+	p.dirty.Store(true)
+	log.Printf("INFO: [pool] quota window: %s model=%s %d%% used (threshold %d%%), parked until %s",
+		logfmt.Label(uid, e.a.Nickname), model, percent, p.modelQuotaSkipPercent, resetAt.Format(time.RFC3339))
+}
+
+// SetModelQuotaSkipPercent 注入「模型 24h 窗口额度已用百分比」阈值（0 = 关闭；100 = 满 100% 才停）。
+func (p *Pool) SetModelQuotaSkipPercent(v int) {
+	if v < 0 {
+		v = 0
+	}
+	if v > 100 {
+		v = 100
+	}
+	p.mu.Lock()
+	p.modelQuotaSkipPercent = v
+	p.mu.Unlock()
+}

@@ -81,6 +81,11 @@ var autoActions = []autoAction{
 		run:      runBuddyApp,
 	},
 	{
+		TaskCode: "Buddy_APP_Click",
+		Desc:     "上报「发现应用」进入 Buddy 应用的五连事件链（同 Buddy_App 判据，2026-12 上游新任务）",
+		run:      runBuddyApp,
+	},
+	{
 		TaskCode: "automation_1",
 		Desc:     "上报「定时任务创建」事件（已验证：纯 API 可点亮）",
 		run:      runAutomationCreate,
@@ -1203,72 +1208,87 @@ func runExpertUseTarget(p *Panel, a *auth.Auth, code string) (string, error) {
 func (p *Panel) runAutoAll(a *auth.Auth) []map[string]any {
 	var out []map[string]any
 
-	// 阶段 0：批量接受尚未接受的任务（失败不阻塞——行为事件才是进度唯一判据）。
-	if tasks, err := p.cfg.Upstream.ListTasks(a); err == nil {
-		var codes []string
-		for _, t := range tasks {
-			if !t.Claimed && !t.Locked && t.AcceptStatus != "accepted" && t.AcceptStatus != "completed" {
-				codes = append(codes, t.TaskCode)
-			}
-		}
-		if len(codes) > 0 {
-			if err := p.cfg.Upstream.AcceptTasks(a, codes); err != nil {
-				out = append(out, map[string]any{
-					"task_code": "(批量接受)", "status": "error",
-					"message": "接受任务失败（不阻塞后续）: " + err.Error(),
-				})
-			} else {
-				out = append(out, map[string]any{
-					"task_code": "(批量接受)", "status": "done",
-					"message": fmt.Sprintf("已接受 %d 个任务", len(codes)),
-				})
-				time.Sleep(reportGap)
-			}
-		}
+	// 阶段 0：一轮只拉一次任务列表（默认口径 + 小程序口径，按 task_code 去重合并）。
+	// 此前按 30 个注册动作逐个 taskByCode（每次一记 ListTasks GET），紧循环十几记
+	// 就打满上游 IP 级限流（429 Too Many Requests），表现为「跳过 11 / 失败 19」。
+	// 现在以本轮快照为准：只执行该账号当前实际存在的任务。
+	tasks, err := p.cfg.Upstream.ListTasks(a)
+	if err != nil {
+		return []map[string]any{{
+			"task_code": "(任务列表)", "status": "error",
+			"message": "查询任务列表失败: " + err.Error(),
+		}}
 	}
-
-	// 阶段 0b：小程序口径任务单独接受（默认列表不含 mp 码；失败不阻塞）。
-	if mpTasks, err := p.cfg.Upstream.ListTasksMP(a); err == nil {
-		var mpCodes []string
+	byCode := make(map[string]upstream.Task, len(tasks)+4)
+	defaultSet := make(map[string]bool, len(tasks))
+	for _, t := range tasks {
+		byCode[t.TaskCode] = t
+		defaultSet[t.TaskCode] = true
+	}
+	mpTasks, mpErr := p.cfg.Upstream.ListTasksMP(a)
+	if mpErr == nil {
 		for _, t := range mpTasks {
-			if !t.Claimed && !t.Locked && t.AcceptStatus != "accepted" && t.AcceptStatus != "completed" {
-				mpCodes = append(mpCodes, t.TaskCode)
-			}
-		}
-		if len(mpCodes) > 0 {
-			if err := p.cfg.Upstream.AcceptTasksMP(a, mpCodes); err != nil {
-				out = append(out, map[string]any{
-					"task_code": "(批量接受-mp)", "status": "error",
-					"message": "接受小程序任务失败（不阻塞后续）: " + err.Error(),
-				})
-			} else {
-				out = append(out, map[string]any{
-					"task_code": "(批量接受-mp)", "status": "done",
-					"message": fmt.Sprintf("已接受 %d 个小程序任务", len(mpCodes)),
-				})
-				time.Sleep(reportGap)
+			if _, ok := byCode[t.TaskCode]; !ok {
+				byCode[t.TaskCode] = t
 			}
 		}
 	}
 
-	for _, act := range autoActions {
-		item := map[string]any{"task_code": act.TaskCode, "desc": act.Desc}
-		before, err := p.taskByCode(a, act.TaskCode)
-		if err != nil {
-			item["status"] = "error"
-			item["message"] = "查询失败: " + err.Error()
-			out = append(out, item)
+	// 阶段 0b：批量接受尚未接受的任务（默认口径 + 小程序口径分开提交，幂等；失败不阻塞）。
+	var defaultCodes, mpCodes []string
+	for _, t := range tasks {
+		if t.Claimed || t.Locked || t.AcceptStatus == "accepted" || t.AcceptStatus == "completed" {
 			continue
 		}
-		if before == nil {
+		if isMPTaskCode(t.TaskCode) {
+			continue // mp 专属码走 AcceptTasksMP（缺 mp 头 accept 返回 task not found）
+		}
+		defaultCodes = append(defaultCodes, t.TaskCode)
+	}
+	if mpErr == nil {
+		for _, t := range mpTasks {
+			if t.Claimed || t.Locked || t.AcceptStatus == "accepted" || t.AcceptStatus == "completed" {
+				continue
+			}
+			if defaultSet[t.TaskCode] && !isMPTaskCode(t.TaskCode) {
+				continue // 默认口径已覆盖，由 AcceptTasks 提交
+			}
+			mpCodes = append(mpCodes, t.TaskCode)
+		}
+	}
+	acceptBatch := func(label, okMsg string, codes []string, fn func(*auth.Auth, []string) error) {
+		if len(codes) == 0 {
+			return
+		}
+		item := map[string]any{"task_code": label}
+		if err := fn(a, codes); err != nil {
+			item["status"] = "error"
+			item["message"] = "接受任务失败（不阻塞后续）: " + err.Error()
+		} else {
+			item["status"] = "done"
+			item["message"] = fmt.Sprintf(okMsg, len(codes))
+			time.Sleep(reportGap)
+		}
+		out = append(out, item)
+	}
+	acceptBatch("(批量接受)", "已接受 %d 个任务", defaultCodes, p.cfg.Upstream.AcceptTasks)
+	acceptBatch("(批量接受-mp)", "已接受 %d 个小程序任务", mpCodes, p.cfg.Upstream.AcceptTasksMP)
+
+	for _, act := range autoActions {
+		before, ok := byCode[act.TaskCode]
+		if !ok {
+			continue // 该账号当前没有此任务：跳过（不再为它多打一次任务列表）
+		}
+		item := map[string]any{"task_code": act.TaskCode, "desc": act.Desc}
+		if before.Locked && !before.Claimed {
 			item["status"] = "skipped"
-			item["message"] = "该账号无此任务"
+			item["message"] = "任务未解锁"
 			out = append(out, item)
 			continue
 		}
 		if before.Claimed || before.Current >= before.Target && before.Target > 0 {
 			item["status"] = "skipped"
-			msg := "已完成（" + taskProgressText(before) + "）"
+			msg := "已完成（" + taskProgressText(&before) + "）"
 			// 达标未领：先补领再跳过（issue #174）。经真实对话等链路点亮的
 			// 任务不经过任何自动动作，若这里只 skip，奖永远没人领（积分卡在
 			// 半路）。claim 幂等（重复领返回 already_claimed → 0 分 0 能），

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,6 +55,7 @@ type chatStat struct {
 	status           int
 	requestID        string
 	outcome          string
+	finishReason     string
 	attempts         int
 	credit           float64
 	hasCredit        bool
@@ -111,6 +113,14 @@ type chatStatsReader struct {
 	hasCredit  bool
 	credit     float64
 	errorFrame bool
+	// finishReason 上游 choices[0].finish_reason（末个非空值），用于识别 abort 截断。
+	finishReason string
+	// usage.quota（上游只对免费/促销档模型下发）：该 (账号, 模型) 24h 窗口已用百分比
+	// 与重置时刻。达到 pool.model_quota_skip_percent 就主动停车到窗口重置。
+	quotaModel   string
+	quotaPercent int
+	quotaReset   time.Time
+	hasQuota     bool
 	// cacheHit/cacheMiss 上游末帧 usage.prompt_cache_hit_tokens / miss_tokens，
 	// 供用量桶的命中率维度与 reqlog 逐次记录（issue #92）。
 	hasCacheHit  bool
@@ -126,7 +136,16 @@ func newChatStatsReaderSince(r io.Reader, since time.Time) *chatStatsReader {
 }
 
 // TTFB 返回首个 data 帧到达耗时；无帧时为 0。
-func (s *chatStatsReader) TTFB() time.Duration { return s.ttfb }
+//
+// 已见帧但测得 0（Windows 时钟粒度 ~0.5ms，亚毫秒往返常读出 0）时返回 1µs：
+// 「有观测」与「没有观测」必须可区分——延迟选号（pool.NoteLatency）与速率
+// 计算都按 >0 判「有样本」，返回真 0 会把一批真实样本当缺失丢掉。
+func (s *chatStatsReader) TTFB() time.Duration {
+	if s.seen && s.ttfb <= 0 {
+		return time.Microsecond
+	}
+	return s.ttfb
+}
 
 // Tokens 返回末帧 usage.completion_tokens 与是否缺失；无 usage 时 ok=false。
 func (s *chatStatsReader) Tokens() (int, bool) { return s.completionTokens, s.hasCompletionTokens }
@@ -165,6 +184,9 @@ func (s *chatStatsReader) parseSSELine(line string) {
 	}
 	var chunk struct {
 		Error json.RawMessage `json:"error"`
+		Choices []struct {
+			FinishReason *string `json:"finish_reason"`
+		} `json:"choices"`
 		Usage *struct {
 			PromptTokens         *int     `json:"prompt_tokens"`
 			CompletionTokens     *int     `json:"completion_tokens"`
@@ -172,16 +194,24 @@ func (s *chatStatsReader) parseSSELine(line string) {
 			Credit               *float64 `json:"credit"`
 			PromptCacheHitTokens *int     `json:"prompt_cache_hit_tokens"`
 			PromptCacheMissTok   *int     `json:"prompt_cache_miss_tokens"`
+			Quota                *struct {
+				Model   string          `json:"model"`
+				Percent int             `json:"percent"`
+				ResetAt json.RawMessage `json:"reset_at"`
+			} `json:"quota"`
 		} `json:"usage"`
 	}
-	if json.Unmarshal([]byte(payload), &chunk) != nil || chunk.Usage == nil {
-		if json.Unmarshal([]byte(payload), &chunk) == nil && len(chunk.Error) > 0 {
-			s.errorFrame = true
-		}
+	if json.Unmarshal([]byte(payload), &chunk) != nil {
 		return
 	}
 	if len(chunk.Error) > 0 {
 		s.errorFrame = true
+	}
+	if len(chunk.Choices) > 0 && chunk.Choices[0].FinishReason != nil && *chunk.Choices[0].FinishReason != "" {
+		s.finishReason = *chunk.Choices[0].FinishReason
+	}
+	if chunk.Usage == nil {
+		return
 	}
 	if chunk.Usage.PromptTokens != nil {
 		s.hasPromptTokens = true
@@ -207,6 +237,44 @@ func (s *chatStatsReader) parseSSELine(line string) {
 		s.hasCacheMiss = true
 		s.cacheMiss = *chunk.Usage.PromptCacheMissTok
 	}
+	// usage.quota 只在免费/促销档模型上下发；reset_at 见过字符串与数字两种写法。
+	if q := chunk.Usage.Quota; q != nil && q.Percent >= 0 {
+		if resetAt := parseQuotaReset(q.ResetAt); !resetAt.IsZero() {
+			s.hasQuota = true
+			s.quotaModel = q.Model
+			s.quotaPercent = q.Percent
+			s.quotaReset = resetAt
+		}
+	}
+}
+
+// parseQuotaReset 解析 usage.quota.reset_at：unix 秒（数字或字符串）或 RFC3339。
+func parseQuotaReset(raw json.RawMessage) time.Time {
+	if len(raw) == 0 {
+		return time.Time{}
+	}
+	var num json.Number
+	if err := json.Unmarshal(raw, &num); err == nil {
+		if v, err := num.Int64(); err == nil && v > 0 {
+			return time.Unix(v, 0)
+		}
+	}
+	var str string
+	if err := json.Unmarshal(raw, &str); err == nil {
+		str = strings.TrimSpace(str)
+		if v, err := strconv.ParseInt(str, 10, 64); err == nil && v > 0 {
+			return time.Unix(v, 0)
+		}
+		if t, err := time.Parse(time.RFC3339, str); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
+}
+
+// Quota 返回末帧 usage.quota（该账号该模型的 24h 窗口已用百分比与重置时刻）。
+func (s *chatStatsReader) Quota() (model string, percent int, resetAt time.Time, ok bool) {
+	return s.quotaModel, s.quotaPercent, s.quotaReset, s.hasQuota
 }
 
 // CacheTokens 返回末帧 usage 的缓存命中 / 未命中 token 数。miss 缺失时按
@@ -235,6 +303,9 @@ func (s *chatStatsReader) CacheTokens() (hit, miss int64, ok bool) {
 
 // SawErrorFrame 报告流中是否透传过 SSE error 帧。
 func (s *chatStatsReader) SawErrorFrame() bool { return s.errorFrame }
+
+// FinishReason 返回流中观测到的 choices[0].finish_reason（末个非空值）。
+func (s *chatStatsReader) FinishReason() string { return s.finishReason }
 
 // Read 返回原始数据，同时解析统计 TTFB/token。
 func (s *chatStatsReader) Read(p []byte) (int, error) {
@@ -468,6 +539,7 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		// chat 路径以 stat 的模型为准（覆盖 trace.model）。
 		e.Model = s.model
 		e.Outcome = s.outcome
+		e.FinishReason = s.finishReason
 		e.TTFBMs = s.ttfb.Milliseconds()
 		e.Attempts = s.attempts
 		e.PromptTokens = s.promptTokens

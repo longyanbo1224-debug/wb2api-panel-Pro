@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/auth"
 )
@@ -81,5 +83,35 @@ func TestClaimRewardNotCompleted(t *testing.T) {
 	c := &Client{HTTP: srv.Client(), WebBaseCN: srv.URL}
 	if _, _, err := c.ClaimReward(&auth.Auth{AccessToken: "at", UID: "u1"}, "chat_5"); err == nil {
 		t.Fatal("want error for not-completed task")
+	}
+}
+
+// TestListTasksRetriesSoftRate 任务列表撞 429 软限流后退避重试；重试成功返回任务。
+func TestListTasksRetriesSoftRate(t *testing.T) {
+	oldDelays, oldGap := taskListRetryDelays, taskListMinGap
+	taskListRetryDelays = []time.Duration{time.Millisecond}
+	taskListMinGap = 0
+	t.Cleanup(func() { taskListRetryDelays, taskListMinGap = oldDelays, oldGap })
+
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.Write([]byte(`{"error_msg":"Too Many Requests"}`))
+			return
+		}
+		w.Write([]byte(`{"code":0,"msg":"OK","data":{"tasks":[{"task_code":"chat_5","target":5,"current":3,"accept_status":"accepted"}]}}`))
+	}))
+	defer srv.Close()
+	c := &Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, WebBaseCN: srv.URL}
+	tasks, err := c.ListTasks(&auth.Auth{AccessToken: "at", UID: "u1"})
+	if err != nil {
+		t.Fatalf("ListTasks after 429: %v", err)
+	}
+	if len(tasks) != 1 || tasks[0].TaskCode != "chat_5" {
+		t.Fatalf("tasks = %+v, want [chat_5]", tasks)
+	}
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Errorf("calls = %d, want 2（首次 429 + 重试一次）", got)
 	}
 }

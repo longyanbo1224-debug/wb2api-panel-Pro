@@ -35,6 +35,9 @@
     "blackcat_enabled": true,
     "balance_refresh_enabled": true,
     "balance_refresh_minutes": 5,
+    "task_sweep_enabled": true,
+    "task_sweep_minutes": 15,
+    "makeup_cards_per_round": 0,
     "include_disabled_in_tasks": false
   },
   "global": {
@@ -55,14 +58,18 @@
     "client_name": "",
     "device_token": "",
     "device_token_file": "",
-    "passthrough_ip": false
+    "passthrough_ip": false,
+    "restriction_hold_seconds": 1800,
+    "busy_wait_seconds": 60
   },
   "features": {
-    "sanitize_blacklist_fingerprints": true
+    "sanitize_blacklist_fingerprints": true,
+    "narration_enabled": true
   },
   "models": {
-    "_comment": "hidden: 不对外暴露的模型黑名单。裸名=两域都藏；\"cn:xxx\"/\"global:xxx\"=只藏该域。/v1/models 列表过滤 + chat 点名拒绝，面板保存后热生效。",
-    "hidden": []
+    "_comment": "hidden: 不对外暴露的模型黑名单。裸名=两域都藏；\"cn:xxx\"/\"global:xxx\"=只藏该域。/v1/models 列表过滤 + chat 点名拒绝，面板保存后热生效。routes: 有序模型路由表（match 支持 * ? 通配，target 必须带 cn:/global: 前缀），按数组顺序首条命中，热生效。",
+    "hidden": [],
+    "routes": []
   },
   "prompt": {
     "mode": "passthrough",
@@ -95,7 +102,14 @@
     "expiring_soon": "168h",
     "cost_explore_interval": "30m",
     "credit_floor": 100,
-    "cross_domain_fallback": false
+    "cross_domain_fallback": false,
+    "min_dispatch_interval": "0s",
+    "min_dispatch_jitter": "0s",
+    "dispatch_max_wait": "2s",
+    "reserve_credits": 0,
+    "reserve_credits_soft": 0,
+    "daily_credit_limit": 0,
+    "model_quota_skip_percent": 0
   },
   "session_sticky": {
     "enabled": true,

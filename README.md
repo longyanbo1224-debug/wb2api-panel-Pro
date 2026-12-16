@@ -24,7 +24,41 @@
 > **本 README 分两部分**：上半部分（更新记录、手机端 App、账号迁移等）为本仓库维护者编写；
 > 下半部分从标题「⬇️ 以下为原作者 README 原文」起，是原作者 README 原文，内容未作改动。
 
-## 本仓库更新记录（v1.13.0-panel → v1.16.1-panel）
+## 本仓库更新记录（v1.13.0-panel → v1.16.2）
+
+### `v1.16.2`（2026-12-16 · 修复 / 升级）
+
+1. **积分任务一键执行 429 限流修复**：`runAutoAll` 改为每轮只拉一次默认口径 + 一次小程序口径任务列表并合并快照，只执行账号当前实际存在的任务，不再按 30 个注册动作逐个查列表（此前十几记连发触发上游 IP 级 429，表现为「跳过 11 / 失败 19」）。
+2. **任务列表读取节流与退避**：`ListTasks`/`ListTasksMP` 增加全局最小请求间隔（600ms）与 429 `soft_rate` 退避重试（2s/5s/10s，仅只读列表重试）；维护类批量任务（签到/保活/余额刷新）串行并加账号间隔，扫描/清扫并发有界。
+3. **新增自动任务 `Buddy_APP_Click`**（发现应用），复用 Buddy 应用五连事件上报；后端动作表与前端 `AUTO_TASKS` 同步登记。
+4. **对齐 WorkBuddy 5.13.1 客户端指纹**：CN 版本段升至 5.13.1、内置 CLI 升至 2.185.0；Global 版本段升至 5.12.5（CLI 保持 2.181.0）；UA 按 realm 分叉（CN 双段 `WorkBuddy`，Global 第二段 `workbuddy-ai`）；`/v3/config` 改为 RPC 层三段式 UA 并按 CN 补 `X-Requested-With: XMLHttpRequest`；CN 签到 UA 改为 Electron 全串。
+5. **桌面端上报指纹按 realm 更新**：CN 5.13.1（commit 61cd03a9… / releaseDate 1796898248490）、Global 5.12.5（commit fa32a818… / releaseDate 1797266420316）；`X-Domain` 改为裸主机名，CN 带 `qimei36`；补齐 osVersion/cpuModel/cpuCores/memorySize 等字段。
+6. **积分余额聚合只统计积分包**：`CreditPackages` 与 `UserResourceSnapshot` 读取 `CapacityUnit`，过滤掉 `point` 资源点包，避免总额/到期桶虚高。
+7. **SSE `finish_reason=abort/aborted` 记为流失败**：不再算成功或绑定粘性，请求日志新增 `finish_reason` 字段。
+8. **11140 风控连坐保护**：HTTP 错误与 SSE 错误帧同时命中 `code=11140` 与账号受限文案时立即停手（不再换号把下一个号也送进风控）；同域 15 分钟内 ≥2 个不同账号被限 → 该域暂停派发 `upstream.restriction_hold_seconds`（默认 1800s，面板可手动解除），期间新请求返回 503 + `Retry-After`。
+9. **每账号出站最小间隔（带抖动）**：`pool.min_dispatch_interval` / `pool.min_dispatch_jitter`（默认关闭）给同一账号的出站请求排队留节拍，`pool.dispatch_max_wait`（默认 2s）超时则放弃节拍直接出站。
+10. **每日积分预算**：`pool.daily_credit_limit`（默认 0 = 关闭）限制单账号单日可消耗积分，超预算跳过选号。
+11. **保留积分阈值与软线**：`pool.reserve_credits`（硬线）/ `pool.reserve_credits_soft`（软线，仅新会话生效、已有会话继续用到硬线），余额不足时跳过选号；免费模型豁免。
+12. **模型窗口额度避让**：解析流式 `usage.quota`（`percent`/`reset_at`），达到 `pool.model_quota_skip_percent`（默认 0 = 关闭）后该账号该模型避让到 `reset_at`。
+13. **延迟感知选号**：按账号流式 TTFB 的 EWMA 降低慢号权重（临期账号豁免）；成功流记样本。
+14. **余额趋势采样**：新增 `internal/balance`（默认 30 分钟一个采样点、保留 30 天细粒度 + 365 天日粒度，落盘 `balance_history.json`），面板新增 `GET /panel/api/balance_history?days=30`。
+15. **主题三态**：面板主题按钮改为「跟随系统 → 浅色 → 深色」循环。
+16. **任务历史**：新增 `internal/taskhist`（一行一次真实尝试，按日 JSONL，`data/task_history/`），签到 / 活跃上报写入结构化记录；面板新增 `GET /panel/api/task_history?uid=&task=&limit=`（默认 200，上限 1000）。
+17. **每轮补签卡上限**：新增 `schedule.makeup_cards_per_round`（默认 0 = 不限），连登补签一轮最多消耗 N 张补签卡；面板配置页可改并热生效。
+18. **手动按模型清冷却**：新增 `POST /panel/api/accounts/{uid}/clear_cooldown`（body `{"model":"..."}`，空 = 清该账号全部模型级冷却），对应 pool 新方法 `ClearModelCooldown`。
+19. **11140 连坐手动解除**：新增 `POST /panel/api/restriction/release`，`/panel/api/overview` 透出 `restriction_cn_sec` / `restriction_global_sec`。
+20. **模型路由表 `models.routes`**：按数组顺序首条命中把客户端裸模型名改写到目标模型与域（匹配支持 `*` / `?` 通配，目标须带 `cn:` / `global:` 前缀），命中后阻止跨域回退；`/v1/models` 追加显式匹配的别名条目（带 `routed_to`）；面板配置页新增「模型路由」多行编辑（每行 `匹配模式 => 目标`），热生效。
+21. **付费变体单列**：解析上游 `ModelRateLimitCap.lines` 的 `paidId/freeId`，`/v1/models` 列出付费变体并带 `paid_variant_of` 字段，面板模型列表以「付费变体」标签展示。
+22. **按会话归集用量成本**：`internal/usage` 新增按会话维度聚合（会话 id、账号、模型、请求/失败、Prompt/Completion/合计 token、扣除积分、首末活跃时间），用量页新增「按会话」维度；持久化与滚动收敛沿用小时/日分桶规则。
+23. **预告式收尾救援（narration）**：带工具上下文的流式回答在 `finish_reason=stop`、正文停在预告句（冒号/省略号/未闭合代码块/「我将…」承诺句）且未向用户提问时，把已输出正文作为 assistant 前缀、补一条内部续写指令向同一账号续写，续写内容接入同一条 SSE（每次请求最多 2 次）；`features.narration_enabled`（默认 true，面板可关）。
+24. **零输出守卫**：上游 200 流正文/思考/工具调用全空且 `finish_reason=length` 时整条流扣在网关内不发客户端，自动换号重发；全部失败返回 502 `upstream_parse`。
+25. **6020/6021 排队内等待**：上游 `queue.waiting` / `6020` 归为忙等类，按 `data.retry_after`（或 Retry-After 头）在网关内等待一轮后同号重试一次（`upstream.busy_wait_seconds`，默认 60，0 = 关闭）。
+26. **账号 ZIP 导出 / 导入 / 整批回滚**：`GET /panel/api/export/zip` 导出 `auths/workbuddy-<uid>.json` + manifest；`POST /panel/api/import/zip` 导入前自动快照到 `zip_backups/`；`POST /panel/api/import/rollback` 可按批次恢复。面板导入弹窗与账号页提供对应按钮。
+27. **任务历史前端与三档到期提醒**：任务中心新增「任务历史」表（时间/账号/域/任务/触发/状态/备注，可按 UID/任务筛选）；到期提醒按 1 天 / 3 天 / 7 天三档分级。
+28. **客户端接入页**：配置页顶部新增 Base URL / 模型 / 一键复制 curl 卡片。
+29. **批量暂停/恢复选号**：账号池支持按当前状态筛选批量暂停/恢复。
+30. **配置页排版重构**：配置页按语义分节并使用响应式卡片栅格，补充阶段二池参数（保留积分、每日预算、出站节拍、窗口额度避让、连坐暂停时长）与 `models.routes` 的可视化表单。
+31. **任务扫描与余额刷新提速**：任务扫描（`tasks/scan_all`、执行队列预扫描）优先单次小程序口径列表请求（mp 为默认口径超集，失败/空回退默认口径），扫描与队列扫描并发上限 3；余额刷新并发 3 并保留 600ms 起跑节拍，同时加单飞避免后台与手动刷新重复打上游。
 
 ### `v1.16.1-panel`（2026-11-05 · 修复）
 

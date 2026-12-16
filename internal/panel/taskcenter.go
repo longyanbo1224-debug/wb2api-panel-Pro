@@ -54,12 +54,27 @@ func growthPending(t upstream.Task) bool {
 	return autoActionFor(t.TaskCode) != nil
 }
 
+// growthTasksForScan 扫描 / 队列共用的任务列表拉取：
+// 小程序口径（X-Client-Platform: miniprogram）列表实测是默认口径的超集，
+// 常规任务与 mp 专属任务一并下发，优先只打这一记 ListTasksMP；mp 失败或
+// 返回空时回退默认口径 ListTasks。相比默认 + mp 两记请求，扫描请求数减半，
+// 同时仍保持上游任务列表全局节流闸门（taskListMinGap）的摊平节奏。
+func (p *Panel) growthTasksForScan(a *auth.Auth) ([]upstream.Task, error) {
+	if mpTasks, mpErr := p.cfg.Upstream.ListTasksMP(a); mpErr == nil && len(mpTasks) > 0 {
+		return mpTasks, nil
+	}
+	return p.cfg.Upstream.ListTasks(a)
+}
+
 // tasksScanAll 扫描全部账号：成长任务（未完成+可自动化，含 mp 口径合并）。
 // 只读操作，并发拉取（账号数个位数）。
 func (p *Panel) tasksScanAll(w http.ResponseWriter, r *http.Request) {
 	states := p.cfg.Pool.List()
 	items := make([]scanAccountItem, len(states))
 	var wg sync.WaitGroup
+	// 并发上限 3：配合 upstream 任务列表全局节流闸门（相邻请求至少间隔
+	// taskListMinGap），请求起跑仍被摊平，只让网络往返相互重叠、缩短总耗时。
+	sem := make(chan struct{}, 3)
 	for i, st := range states {
 		if st.Disabled {
 			continue
@@ -67,6 +82,8 @@ func (p *Panel) tasksScanAll(w http.ResponseWriter, r *http.Request) {
 		wg.Add(1)
 		go func(i int, uid string) {
 			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			a := p.cfg.Pool.AuthByUID(uid)
 			if a == nil {
 				return
@@ -82,25 +99,14 @@ func (p *Panel) tasksScanAll(w http.ResponseWriter, r *http.Request) {
 			if a.IsEnterprise() {
 				return
 			}
-			if tasks, err := p.cfg.Upstream.ListTasks(a); err != nil {
+			// 任务列表只拉一记：mp 口径实测是默认口径的超集（常规任务 + mp 专属
+			// 任务一并下发），优先走 ListTasksMP；失败或空列表时回退默认口径。
+			tasks, err := p.growthTasksForScan(a)
+			if err != nil {
 				it.GrowthErr = err.Error()
 			} else {
 				for _, t := range tasks {
 					if growthPending(t) {
-						it.Growth = append(it.Growth, t)
-					}
-				}
-			}
-			// 小程序口径任务（school_season 校园日 / Sequential_Tasks_1 小程序首对话）
-			// 仅在 mp 头列表下发，与默认口径不重叠——合并进待办列表；mp 列表失败
-			// 静默（无 mp 任务的部署/活动结束时零影响）。
-			if mpTasks, err := p.cfg.Upstream.ListTasksMP(a); err == nil {
-				seen := map[string]bool{}
-				for _, t := range it.Growth {
-					seen[t.TaskCode] = true
-				}
-				for _, t := range mpTasks {
-					if growthPending(t) && !seen[t.TaskCode] {
 						it.Growth = append(it.Growth, t)
 					}
 				}
@@ -209,6 +215,8 @@ func (p *Panel) startGrowthQueue(concurrency int, growth bool) (started bool, to
 	var accts []queueAccount
 	var wg sync.WaitGroup
 	var mu sync.Mutex
+	// 并发上限 3：配合任务列表全局节流闸门，请求起跑仍被摊平，只重叠往返。
+	sem := make(chan struct{}, 3)
 	for _, st := range states {
 		if st.Disabled {
 			continue
@@ -220,6 +228,8 @@ func (p *Panel) startGrowthQueue(concurrency int, growth bool) (started bool, to
 		wg.Add(1)
 		go func(a *auth.Auth) {
 			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			one := queueAccount{a: a}
 			// D4 门控：global 账号无 CN 成长任务体系，不发起任何上游调用。
 			if a.IsGlobal() {
@@ -231,24 +241,10 @@ func (p *Panel) startGrowthQueue(concurrency int, growth bool) (started bool, to
 				return
 			}
 			if growth {
-				if tasks, err := p.cfg.Upstream.ListTasks(a); err == nil {
+				if tasks, err := p.growthTasksForScan(a); err == nil {
 					for _, t := range tasks {
 						if growthPending(t) {
 							one.grow = append(one.grow, t)
-						}
-					}
-					// 合并小程序口径待办（与 tasksScanAll 同口径：mp 列表是默认口径
-					// 超集，按 code 去重；失败静默）。此前此处漏合并——扫描显示
-					// mp 待办而队列报"无可执行待办"。
-					if mpTasks, mpErr := p.cfg.Upstream.ListTasksMP(a); mpErr == nil {
-						seen := map[string]bool{}
-						for _, t := range one.grow {
-							seen[t.TaskCode] = true
-						}
-						for _, t := range mpTasks {
-							if growthPending(t) && !seen[t.TaskCode] {
-								one.grow = append(one.grow, t)
-							}
 						}
 					}
 					sort.Slice(one.grow, func(i, j int) bool { // 按 autoActions 顺序（依赖前置）

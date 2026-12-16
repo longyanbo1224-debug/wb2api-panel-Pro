@@ -69,6 +69,12 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 		if floorBlocked(e) {
 			continue // 积分保底：触底号不接实测收费模型（tier 0/1 不受限）
 		}
+		if p.reserveBlocked(e, p.modelFreeOf(e, reqModel), false) {
+			continue // 保留积分：余额见底且非免费档 → 停牌（软线只拦新会话，此处即新会话）
+		}
+		if p.dailyCapped(e, now) {
+			continue // 每日积分预算已到上限：停到次日 0 点
+		}
 		if p.inFlightFull(e) {
 			continue // 在途占满：跳过（max=0 不限时不触发）
 		}
@@ -156,8 +162,18 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	for _, e := range cands {
 		ti, ci := costTier(e)
 		if ti == bestTier {
-			ws = append(ws, weighted{e: e, w: p.routingWeightOf(e, maxCredits, now), tier: ti, cost1k: ci})
+			ws = append(ws, weighted{e: e, tier: ti, cost1k: ci})
 		}
+	}
+	// 延迟参考基线 = 本批候选（同一成本层内）有样本账号 EWMA 的中位数；
+	// 先建 ws 再算 ref，最后一次性算权重（避免在比较器里重复现算）。
+	latEntries := make([]*entry, len(ws))
+	for i := range ws {
+		latEntries[i] = ws[i].e
+	}
+	latRef := latencyRefLocked(latEntries)
+	for i := range ws {
+		ws[i].w = p.routingWeightOf(ws[i].e, maxCredits, now, latRef)
 	}
 	if strategy := p.strategyForRealmLocked(realm); strategy != WeightedRandom {
 		ordered := make([]*entry, 0, len(ws))
@@ -330,6 +346,12 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
 		if p.floorBlockedForRealmModel(e, model, realm, now) {
 			continue // 积分保底：触底号不接收费模型（兜底路径同判据）
 		}
+		if p.reserveBlocked(e, p.modelFreeOf(e, model), false) {
+			continue // 保留积分停牌：兜底是最后一道选号路径，同判据
+		}
+		if p.dailyCapped(e, now) {
+			continue // 每日积分预算已到上限
+		}
 		if p.inFlightFull(e) {
 			continue
 		}
@@ -388,10 +410,11 @@ func (p *Pool) pickWeighted(cands []*entry) *entry {
 		}
 	}
 	const scale = 1_000_000 // 定点放大：int64 累加权重大整数抽签
+	latRef := latencyRefLocked(cands)
 	weights := make([]int64, len(cands))
 	var total int64
 	for i, e := range cands {
-		w := p.routingWeightOf(e, maxCredits, now)
+		w := p.routingWeightOf(e, maxCredits, now, latRef)
 		weights[i] = int64(w * scale)
 		total += weights[i]
 	}
@@ -414,7 +437,7 @@ func (p *Pool) pickWeighted(cands []*entry) *entry {
 }
 
 // weightOf 计算单个账号的普通加权分值。
-func (p *Pool) weightOf(e *entry, maxCredits int64, now time.Time) float64 {
+func (p *Pool) weightOf(e *entry, maxCredits int64, now time.Time, latRef float64) float64 {
 	w := 1.0
 	// 1. credits 比例 ×10（会计入 mid-credit 锚点，避免全员 0 时 credits 项为 0）。
 	if maxCredits > 0 {
@@ -434,9 +457,9 @@ func (p *Pool) weightOf(e *entry, maxCredits int64, now time.Time) float64 {
 		}
 		w += idleW
 	}
-	// 3.（原「成功率 ×3」因子已删，对齐上游 success-ema-review：errTotal 是终身
-	// 累计、只增不减，成功率 = successCount/(successCount+errTotal) 会让早期出过错
-	// 的号被永久压权且永不恢复；瞬时健康信号已由冷却/熔断/连败降权承接。）
+	// 3. 延迟乘数（见 latency.go）：TTFB EWMA 相对本批中位数降权，慢号少分流量。
+	// latencyRef 为 0（全员无样本）时乘数恒 1.0，零回归。
+	w *= p.latencyFactor(e, latRef)
 	return w
 }
 
@@ -450,8 +473,8 @@ func expiringNow(e *entry, now time.Time) bool {
 
 // routingWeightOf 在普通账号权重上叠加快过期虚拟实例数量。prefer_expiring=false
 // 或账号无有效快过期批次时，实例数恒为 1，结果与旧 weightOf 完全一致。
-func (p *Pool) routingWeightOf(e *entry, maxCredits int64, now time.Time) float64 {
-	w := p.weightOf(e, maxCredits, now)
+func (p *Pool) routingWeightOf(e *entry, maxCredits int64, now time.Time, latRef float64) float64 {
+	w := p.weightOf(e, maxCredits, now, latRef)
 	if p.preferExpiring && expiringNow(e, now) {
 		return w * expiringVirtualSlots
 	}

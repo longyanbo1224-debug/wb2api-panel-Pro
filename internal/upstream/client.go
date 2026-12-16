@@ -137,6 +137,50 @@ func isQueueFullBody(lower string) bool {
 	return strings.Contains(lower, "queue.full") || strings.Contains(lower, "queue full")
 }
 
+// isQueueWaitingBody 判定 6020「queue.waiting.title」渠道排队（与 6021 queue.full
+// 同属 ErrUpstreamBusy 家族：渠道级容量信号，不罚号）。6020 通常带 data.retry_after，
+// 网关据此可在请求内等一轮再试（见 handler 的 busy_wait_seconds）。
+func isQueueWaitingBody(lower string) bool {
+	return strings.Contains(lower, "queue.waiting") || strings.Contains(lower, "queue waiting")
+}
+
+// bodyRetryAfter 从上游错误 body 里取 data.retry_after（秒，数字或数字字符串），
+// 6020 渠道排队用它给出「N 秒后再来」的口径。取不到返回 0。
+func bodyRetryAfter(body string) time.Duration {
+	var obj map[string]any
+	if json.Unmarshal([]byte(body), &obj) != nil {
+		return 0
+	}
+	// 业务信封可能把 data 放在顶层，也可能包在 error.data / error 里。
+	var data map[string]any
+	for _, k := range []string{"data"} {
+		if d, ok := obj[k].(map[string]any); ok {
+			data = d
+		}
+	}
+	if data == nil {
+		if e, ok := obj["error"].(map[string]any); ok {
+			if d, ok := e["data"].(map[string]any); ok {
+				data = d
+			}
+		}
+	}
+	if data == nil {
+		return 0
+	}
+	switch v := data["retry_after"].(type) {
+	case float64:
+		if v > 0 {
+			return time.Duration(v * float64(time.Second))
+		}
+	case string:
+		if secs, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && secs > 0 {
+			return time.Duration(secs) * time.Second
+		}
+	}
+	return 0
+}
+
 // accountFaultMarkers 账号级授权/配额故障关键词（大小写不敏感子串匹配）。
 //
 // 定位：这类错误是**账号本身状态**决定的本机故障，不是请求格式、不是临时限流、
@@ -612,6 +656,12 @@ func Classify(status int, body string) ErrKind {
 	// 冷却（2026-10-15 实案），且换号白撞放大请求量。429 + 结构化 code 为主判据
 	// （与 14018 同口径）；"queue.full" 固定文案单列为外卡——该文案是上游 i18n
 	// key 原文，语义唯一，非 429 状态码出现同样归本类（防上游换状态码）。
+	// 6020「queue.waiting.title」渠道排队（data.retry_after）：与 6021 同属渠道级容量
+	// 信号，不罚号、不换号；RetryAfter 由调用方从 body 的 data.retry_after 解析，
+	// handler 可据此在请求内等一轮再试（busy_wait_seconds）。
+	if (status == http.StatusTooManyRequests && hasBusinessCode(body, "6020")) || isQueueWaitingBody(lower) {
+		return ErrUpstreamBusy
+	}
 	if (status == http.StatusTooManyRequests && hasBusinessCode(body, "6021")) || isQueueFullBody(lower) {
 		return ErrUpstreamBusy
 	}
@@ -730,6 +780,11 @@ type Client struct {
 	// globalModels 缓存 global 模型名目录探测结果（成功 ∩ 静态 overlay；
 	// 1h TTL + 5min 负缓存），见 global_models.go。按实例持有，测试新建 Client 即隔离。
 	globalModels fetchGlobalModelsCache
+
+	// paidVariantMu/paidVariants 付费变体旁路留存（ModelRateLimitCap.paidId，见
+	// paidvariant.go）。按 realm 分层；只给面板单列展示，不进 /v1/models 菜单口径。
+	paidVariantMu sync.Mutex
+	paidVariants  map[string][]ModelInfo
 
 	// SanitizeFingerprints 出站请求体黑名单指纹脱敏开关（默认 true；false 完全还原）。
 	// 面板保存配置热改 + chat 热路径并发读写，用 atomic.Bool 消除数据竞争。
@@ -1263,6 +1318,10 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			if d, ok := ParseRetryAfter(resp.Header); ok {
 				ue.RetryAfter = d
 			}
+			if ue.RetryAfter == 0 && kind == ErrUpstreamBusy {
+				// 6020 渠道排队的 retry_after 在 body 的 data 里（不是响应头）。
+				ue.RetryAfter = bodyRetryAfter(string(raw))
+			}
 			return nil, resp.StatusCode, raw, ue
 		}
 		// 成功分支：cancel 所有权交给 monitorBody（其 Close 会 cancel）；
@@ -1283,6 +1342,10 @@ type ModelInfo struct {
 	MaxTokens     int64    // = maxOutputTokens（思考与最终回答共享此预算，上游无独立思考上限字段）
 	Efforts       []string // reasoning.supportedEfforts（空=未知/固定档）
 	DefaultEffort string   // reasoning.defaultEffort（新模型键）或 reasoning.effort（老模型键）；空=未返回
+	// PaidVariantOf 付费变体指向的免费模型 id（ModelRateLimitCap.paidId → freeId）：
+	// 免费额度撞顶后上游让客户端从 freeId 切到 paidId，两者在菜单只占一行。
+	// 面板单列该变体（带「付费变体」标记），普通模型为空。
+	PaidVariantOf string
 
 	// 模型目录全字段（models-full-fields）：
 	Description        string   // descriptionZh 中文描述
@@ -1900,6 +1963,10 @@ func (c *Client) fetchV3ConfigModelMap(a *auth.Auth, ua string) (map[string]Mode
 						TargetModelID string `json:"targetModelId"`
 					} `json:"banners"`
 				} `json:"ModelTrialBanner"`
+				// 免费额度撞顶后的付费变体表（freeId → paidId），见 paidvariant.go。
+				ModelRateLimitCap struct {
+					Lines []v3RateLimitLine `json:"lines"`
+				} `json:"ModelRateLimitCap"`
 			} `json:"productFeaturesConfig"`
 			ModelPromotions []v3ModelPromotion `json:"modelPromotions"`
 		} `json:"data"`
@@ -1950,6 +2017,10 @@ func (c *Client) fetchV3ConfigModelMap(a *auth.Auth, ua string) (map[string]Mode
 	// 倍率，如 hy4-preview-f 的 x0.29），而 WorkBuddy 客户端显示的是生效价（试用/
 	// 折扣窗口内 factor 打折）——面板据此展示「生效价 + 标签 + 牌价」。
 	applyModelPromotions(out, env.Data.ModelPromotions)
+	// 付费变体（ModelRateLimitCap.paidId → freeId）：这批 id 在客户端菜单里与免费行
+	// 合并，但面板要单列（见 paidvariant.go）。用未过滤的全量目录留存，避免下游
+	// nonChatModel/pick 口径把它滤掉之后再无来源。
+	c.stashPaidVariants(a.Realm(), env.Data.ProductFeaturesConfig.ModelRateLimitCap.Lines, out)
 
 	if len(out) == 0 {
 		return nil, fmt.Errorf("v3/config returned empty models")
@@ -2065,6 +2136,7 @@ func (c *Client) CreditPackages(a *auth.Auth) ([]CreditPackage, int64, int64, er
 					PackageCode    string `json:"PackageCode"`
 					SubProductCode string `json:"SubProductCode"`
 					SubProductName string `json:"SubProductName"`
+					CapacityUnit   string `json:"CapacityUnit"`
 				} `json:"Accounts"`
 			} `json:"Data"`
 		} `json:"Response"`
@@ -2076,6 +2148,9 @@ func (c *Client) CreditPackages(a *auth.Auth) ([]CreditPackage, int64, int64, er
 	out := make([]CreditPackage, 0, len(packs))
 	var sumRemain, sumSize int64
 	for _, p := range packs {
+		if !isCreditUnit(p.CapacityUnit) {
+			continue
+		}
 		cp := CreditPackage{
 			Name:           p.PackageName,
 			PackageCode:    p.PackageCode,
@@ -2325,6 +2400,7 @@ func (c *Client) UserResourceSnapshot(a *auth.Auth, soon time.Duration) (remain,
 					CycleCapacitySize   int64  `json:"CycleCapacitySize"`
 					CycleCapacityRemain int64  `json:"CycleCapacityRemain"`
 					CycleCapacityUsed   int64  `json:"CycleCapacityUsed"`
+					CapacityUnit        string `json:"CapacityUnit"`
 				} `json:"Accounts"`
 			} `json:"Data"`
 		} `json:"Response"`
@@ -2334,6 +2410,9 @@ func (c *Client) UserResourceSnapshot(a *auth.Auth, soon time.Duration) (remain,
 	}
 	byDate := make(map[string]*ExpiryBucket)
 	for _, acct := range resp.Response.Data.Accounts {
+		if !isCreditUnit(acct.CapacityUnit) {
+			continue
+		}
 		r, _, size := packageRemainUsed(respAccount{
 			CapacityRemain:      acct.CapacityRemain,
 			CapacityUsed:        acct.CapacityUsed,
@@ -2423,6 +2502,12 @@ func (c *Client) notifyCredits(a *auth.Auth, credits int64, err error) {
 		}
 	}()
 	(*fn)(a.UID, credits)
+}
+
+// isCreditUnit 计量单位是否为积分；资源点包（"point"）同列在 Accounts 里，但是另一套余额。
+func isCreditUnit(unit string) bool {
+	u := strings.ToLower(strings.TrimSpace(unit))
+	return u == "" || u == "credits" || u == "credit"
 }
 
 // respAccount 供 packageRemainUsed 解析的套餐字段（CreditPackages 的逐包结构同构）。

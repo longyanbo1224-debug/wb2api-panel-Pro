@@ -24,6 +24,14 @@ var errEmptyStream = errors.New("upstream stream contained no valid data events"
 // upstream_parse 同语义），与客户端断连类错误区分。
 func IsEmptyStreamError(err error) bool { return errors.Is(err, errEmptyStream) }
 
+// ErrZeroLengthOutput 上游 200 流「正文 / 思考 / 工具调用全空」且以 finish_reason=length
+// 结束（零输出守卫）。StreamHint 在整条流都无真实输出时把帧全部扣住、不向客户端写
+// 任何字节，返回本哨兵，调用方可以换号重发同一个请求。
+var ErrZeroLengthOutput = errors.New("upstream stream produced no output and finished with length")
+
+// IsZeroLengthOutputError 报告错误是否为「零输出 length 截断」。
+func IsZeroLengthOutputError(err error) bool { return errors.Is(err, ErrZeroLengthOutput) }
+
 // Aggregate 读取完整 SSE 流，聚合 delta.content 为单个 OpenAI chat.completion 响应。
 // 分片/半行由 bufio.Reader.ReadString 处理；遇到 "data: [DONE]" 结束。
 // tool_calls 以流式 delta 到达（按 index 合并：首片带 id/type/name，后续只带 arguments 片段）。
@@ -525,6 +533,19 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	h.Set("X-Accel-Buffering", "no")
 	fl, _ := w.(http.Flusher)
 
+	// 零输出守卫：在出现「真实输出」（正文 / 思考 / 工具调用）之前先把要写出的帧
+	// 扣住、不发给客户端；一旦出现真实输出就整批放出，之后照常逐帧透传。这样
+	// 「200 但正文/思考/工具调用全空且 finish_reason=length」的流对客户端是零字节，
+	// 调用方可以换号重发（见 handler 的 IsZeroLengthOutputError 分支）。
+	type heldFrame struct {
+		raw     bool
+		payload string
+	}
+	var held []heldFrame
+	holding := true
+	sawOutput := false
+	finishReason := ""
+
 	// toolCallSeen 跨帧记录 delta.tool_calls 里已发过首片的 index，
 	// 供逐 chunk 透传时收敛 name 为「每 index 一次」（对齐 OpenAI 官方流）。
 	toolCallSeen := map[int]bool{}
@@ -544,8 +565,12 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	maxToolIdx := -1
 	toolFinishSent := false
 
-	// writeSSE 原样写出一帧并 flush。
+	// writeSSE 原样写出一帧并 flush（扣留期只入队，等首个真实输出出现再整批写出）。
 	writeSSE := func(payload string) error {
+		if holding {
+			held = append(held, heldFrame{payload: payload})
+			return nil
+		}
 		if _, werr := io.WriteString(w, "data: "+payload+"\n\n"); werr != nil {
 			return werr
 		}
@@ -553,6 +578,68 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 			fl.Flush()
 		}
 		return nil
+	}
+
+	// releaseHeld 停止扣留，按入队顺序把已扣留的帧原样写出并 flush。
+	releaseHeld := func() error {
+		if !holding {
+			return nil
+		}
+		holding = false
+		for _, f := range held {
+			text := f.payload
+			if !f.raw {
+				text = "data: " + f.payload + "\n\n"
+			}
+			if _, werr := io.WriteString(w, text); werr != nil {
+				return werr
+			}
+		}
+		held = nil
+		if fl != nil {
+			fl.Flush()
+		}
+		return nil
+	}
+
+	// frameHasOutput 报告一帧是否带真实输出（正文 / 思考 / 工具调用任一非空）。
+	frameHasOutput := func(obj map[string]any) bool {
+		chs, _ := obj["choices"].([]any)
+		for _, ci := range chs {
+			c, _ := ci.(map[string]any)
+			if c == nil {
+				continue
+			}
+			for _, key := range []string{"delta", "message"} {
+				d, _ := c[key].(map[string]any)
+				if d == nil {
+					continue
+				}
+				for _, k := range []string{"content", "reasoning_content", "reasoning"} {
+					if s, ok := d[k].(string); ok && s != "" {
+						return true
+					}
+				}
+				if tcs, ok := d["tool_calls"].([]any); ok && len(tcs) > 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// noteFinish 记下最后一个非空 finish_reason（零输出守卫判据）。
+	noteFinish := func(obj map[string]any) {
+		chs, _ := obj["choices"].([]any)
+		for _, ci := range chs {
+			c, _ := ci.(map[string]any)
+			if c == nil {
+				continue
+			}
+			if s, ok := c["finish_reason"].(string); ok && s != "" {
+				finishReason = s
+			}
+		}
 	}
 
 	// writeRaw 原样写出一帧（绕过 normalizeFrame）。上游 error 帧（error-passthrough）
@@ -699,6 +786,14 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 			}
 			return 1, nil
 		}
+		// 零输出守卫：先记 finish_reason，见到首个真实输出才放行已扣留的全部帧。
+		noteFinish(obj)
+		if holding && frameHasOutput(obj) {
+			sawOutput = true
+			if werr := releaseHeld(); werr != nil {
+				return 0, werr
+			}
+		}
 		for _, ch := range repairFrame(obj) {
 			if werr := writeChunk(ch, payload); werr != nil {
 				return 0, werr
@@ -725,7 +820,11 @@ readLoop:
 				return werr
 			}
 		case trimmed != "":
-			// 注释/其他行：原样透传
+			// 注释/其他行：原样透传（扣留期一并扣住，避免提前把 200 状态发给客户端）
+			if holding {
+				held = append(held, heldFrame{raw: true, payload: line})
+				break
+			}
 			if _, werr := io.WriteString(w, line); werr != nil {
 				return werr
 			}
@@ -746,6 +845,11 @@ readLoop:
 	// finish_reason: tool_calls，保证客户端不会把「工具调用回合」读成「模型只说了话」。
 	if repair.Enabled() {
 		if tail := repair.Flush(); tail != "" {
+			// 尾部回吐的正文属于真实输出：先放行扣留帧，再写尾部帧。
+			sawOutput = true
+			if werr := releaseHeld(); werr != nil {
+				return werr
+			}
 			tailObj := map[string]any{
 				"object": "chat.completion.chunk",
 				"choices": []any{map[string]any{
@@ -762,6 +866,16 @@ readLoop:
 			if werr := writeChunk(finishOnlyFrame(map[string]any{}, "tool_calls"), ""); werr != nil {
 				return werr
 			}
+		}
+	}
+	// 零输出守卫：整条流没有任何正文/思考/工具调用，且上游以 length 截断收尾。
+	// 此刻客户端一个字节都没收到（帧全部在 held 里），返回哨兵让调用方换号重发。
+	if holding && !sawOutput && finishReason == "length" {
+		return ErrZeroLengthOutput
+	}
+	if holding {
+		if werr := releaseHeld(); werr != nil {
+			return werr
 		}
 	}
 	// 空流（0 有效帧）：先写一帧 error（绕过 normalizeFrame 原样保留 error 字段），

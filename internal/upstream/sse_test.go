@@ -3,6 +3,7 @@ package upstream
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -995,6 +996,38 @@ func TestUserResourceSnapshotDeductionEndTime(t *testing.T) {
 		if p.Name == "experience" && p.ExpiresAt != far.UnixMilli() {
 			t.Fatalf("CreditPackages experience expires_at=%d want %d（两条路径必须同口径）", p.ExpiresAt, far.UnixMilli())
 		}
+	}
+}
+
+// 资源点包（CapacityUnit=point）与积分包同列在 Accounts 里，但属于另一套余额；
+// CreditPackages 与 UserResourceSnapshot 都必须只统计积分包。
+func TestResourcePointPacksAreNotCredits(t *testing.T) {
+	end := time.Now().In(softRateResetLoc).AddDate(1, 0, 0).Truncate(time.Second)
+	payload := `{"code":0,"data":{"Response":{"Data":{"Accounts":[` +
+		`{"PackageName":"trial","CapacityUnit":"credits","CycleCapacitySize":500,"CycleCapacityRemain":124,"CycleCapacityUsed":376,` +
+		`"DeductionEndTime":` + fmt.Sprintf("%d", end.UnixMilli()) + `},` +
+		`{"PackageName":"points","CapacityUnit":"point","CycleCapacitySize":15000,"CycleCapacityRemain":15000,"CycleCapacityUsed":0,` +
+		`"DeductionEndTime":` + fmt.Sprintf("%d", end.UnixMilli()) + `}` +
+		`]}}}}`
+	c := testClient(func(r *http.Request) (*http.Response, error) { return jsonResp(200, payload), nil })
+	a := &auth.Auth{AccessToken: "at", UID: "u1"}
+
+	packs, remain, size, err := c.CreditPackages(a)
+	if err != nil {
+		t.Fatalf("packages: %v", err)
+	}
+	if remain != 124 || size != 500 || len(packs) != 1 {
+		t.Fatalf("packages remain/size/n=%d/%d/%d want 124/500/1", remain, size, len(packs))
+	}
+	remain, total, _, _, _, buckets, err := c.UserResourceSnapshot(a, 0)
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if remain != 124 || total != 500 {
+		t.Fatalf("snapshot remain/total=%d/%d want 124/500", remain, total)
+	}
+	if len(buckets) != 1 || buckets[0].Remain != 124 {
+		t.Fatalf("buckets=%+v want one bucket of 124", buckets)
 	}
 }
 

@@ -134,6 +134,15 @@ type Status struct {
 	InFlight     int       `json:"in_flight"`
 	BreakerFails int       `json:"breaker_fails"`
 	BreakerUntil time.Time `json:"breaker_until,omitempty"`
+	// ReserveBlocked 是否因「保留积分」停牌（余额已知且 <= 阈值）：仍在池中、
+	// 照常签到保活，只是不接新单。
+	ReserveBlocked bool `json:"reserve_blocked,omitempty"`
+	// DailyCreditSpent / DailyCreditLimit / DailyCreditCapped 每账号每日积分预算观测。
+	DailyCreditSpent  float64 `json:"daily_credit_spent,omitempty"`
+	DailyCreditLimit  float64 `json:"daily_credit_limit,omitempty"`
+	DailyCreditCapped bool    `json:"daily_credit_capped,omitempty"`
+	// LatencyMs 账号级流式 TTFB EWMA（毫秒；0 = 尚无样本）。
+	LatencyMs int64 `json:"latency_ms,omitempty"`
 }
 
 // ModelCostStatus 单个 (账号, 模型) 的成本台账行（P1-anti-monopoly 可观测性）。
@@ -273,6 +282,16 @@ type entry struct {
 	// 持久化（stateAccount.ModelCosts，P1-anti-monopoly）：重启后成本知识保留；
 	// 落盘/恢复按 modelCostTTL 惰性过滤，陈旧观测不复活。
 	modelCost map[string]modelCostEntry
+	// latencyEWMA / hasLatency 账号级流式 TTFB 的指数加权均值（毫秒，运行态）。
+	// 乘性进入选号权重（见 latency.go）；只有流式成功才更新。
+	latencyEWMA float64
+	hasLatency  bool
+	// dispatchAt 本账号下一次允许出站的时刻（账号级出站节拍，见 dispatch.go）。
+	// 独立由 p.dispatchMu 保护（不与 p.mu 同锁，避免持锁发 HTTP 的死锁）。
+	dispatchAt time.Time
+	// dailySpent / dailyDay 当日累计实扣积分与所属自然日（每日积分预算，见 state.go）。
+	dailySpent float64
+	dailyDay   string
 	// inFlight 单账号在途请求数（运行态，不持久化）。用 atomic 避免 Pick 热路径拿写锁。
 	inFlight atomic.Int64
 }

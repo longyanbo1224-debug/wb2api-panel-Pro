@@ -11,9 +11,11 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/auth"
@@ -42,6 +44,15 @@ type Config struct {
 	RedisMode    string
 	SoftCooldown time.Duration // 429/限流文案软冷却基数，默认 600s（连续触发指数退避，封顶 soft_rate_max）
 	RefreshSkew  time.Duration // token 提前刷新窗口，默认 10m
+	// RestrictionHold 11140 风控连坐的按域暂停派发时长（upstream.restriction_hold_seconds；
+	// 0 = 只保留「命中即停手」，不做全域暂停）。
+	RestrictionHold time.Duration
+	// BusyWaitMax 6020/6021 渠道排队时网关内等一轮的上限（upstream.busy_wait_seconds，
+	// 默认 60s，0 = 不等直接透传 429/503）。上游明示 retry_after 时才等。
+	BusyWaitMax time.Duration
+	// NarrationEnabled 预告式收尾救援（features.narration_enabled）。Live 为 nil 的
+	// 裸用/测试路径用这个静态值；Live 存在时以快照 NarrationOff 为准。
+	NarrationEnabled bool
 
 	// Panel 管理面板 handler（可选；nil = 不挂载）。挂载在 /panel/ 前缀下，
 	// 面板自带 Bearer 鉴权（同一 api_key）与内嵌静态资源，主路由只做转发。
@@ -65,6 +76,8 @@ type Config struct {
 	// ModelsHidden 模型黑名单原始条目（config models.hidden；Live 为 nil 的
 	// 裸用/测试路径经 loadLive() 归一化后使用）。
 	ModelsHidden []string
+	// ModelsRoutes 模型路由表原始条目（config models.routes）；运行期以 Live 快照为准。
+	ModelsRoutes []livecfg.ModelRoute
 
 	// Usage 逐请求用量记录器（可选；nil = 不记录）。
 	// 在 recordAttempt 这一唯一汇聚点调用，因此流式/非流式、成功/失败都会计入，
@@ -99,6 +112,9 @@ func (h *Handler) loadLive() livecfg.Snapshot {
 		SoftCooldown:     h.cfg.SoftCooldown,
 		RecordClientInfo: h.cfg.RecordClientInfo,
 		HiddenModels:     livecfg.NormalizeHiddenModels(h.cfg.ModelsHidden),
+		ModelRoutes:      h.cfg.ModelsRoutes,
+		RestrictionHold:  h.cfg.RestrictionHold,
+		NarrationOff:     !h.cfg.NarrationEnabled,
 	}
 }
 
@@ -132,6 +148,11 @@ type Handler struct {
 	// wafIP WAF IP 级拦截状态机（fail-fast，wafip.go）：短窗多号 WAF 403 →
 	// 激活期轮转遇 WAF 403 直接终止（不放大请求量）。进程内状态、重启清零。
 	wafIP wafIPGate
+	// restrict 11140 风控连坐保护（restrict.go）：同域短窗多号被限 → 该域暂停派发。
+	restrict restrictionGate
+	// restrictionHoldNs 热更新的连坐暂停时长（纳秒；set 为 false 时回退 cfg.RestrictionHold）。
+	restrictionHoldNs  atomic.Int64
+	restrictionHoldSet atomic.Bool
 }
 
 // NewHandler 构建 handler。
@@ -149,6 +170,10 @@ func NewHandler(cfg Config) *Handler {
 		cfg.PromptMode = "custom" // 缺省 custom：网关自有提示词
 	}
 	h := &Handler{cfg: cfg, mux: http.NewServeMux()}
+	if cfg.RestrictionHold > 0 {
+		h.restrictionHoldNs.Store(int64(cfg.RestrictionHold))
+		h.restrictionHoldSet.Store(true)
+	}
 	// TaskOnly（手机端/单机任务模式）不注册任何反代端点：请求落到 ServeMux 的
 	// 默认 404，且**不进入**鉴权分支——不存在的路径没有可泄露的信息。
 	// /healthz 保留（App 靠它判断引擎是否就绪），/panel/ 保留（任务管理界面）。
@@ -427,6 +452,9 @@ func (h *Handler) modelList() []map[string]any {
 		}
 		// 上游模型对象全字段透出（name/描述/标签/倍率/能力旗标等，空值省略）。
 		entry = applyModelInfoFields(entry, mi)
+		if mi.PaidVariantOf != "" {
+			entry["paid_variant_of"] = "cn:" + mi.PaidVariantOf
+		}
 		// effort 能力透出——远端 supportedEfforts 权威，缺失落到 CN 静态兜底表
 		// （客户端可发现档位，不再盲传）。无档位 → 省略字段。
 		if efforts, def := upstream.EffortListing("cn", mi.ID, mi.Efforts, mi.DefaultEffort); efforts != nil {
@@ -465,6 +493,9 @@ func (h *Handler) modelList() []map[string]any {
 			var remoteCtx, remoteOut int64
 			if mi, ok := globalInfos[id]; ok {
 				entry = applyModelInfoFields(entry, mi)
+				if mi.PaidVariantOf != "" {
+					entry["paid_variant_of"] = "global:" + mi.PaidVariantOf
+				}
 				remoteCtx, remoteOut = mi.ContextWindow, mi.MaxTokens
 			}
 			entry["context_length"] = upstream.ContextWindowListingV4(id, remoteCtx, h.cfg.Upstream.HTTP)
@@ -480,6 +511,8 @@ func (h *Handler) modelList() []map[string]any {
 			out = append(out, entry)
 		}
 	}
+	// models.routes：精确 match 的别名条目透出到 /v1/models（id=match、routed_to）。
+	out = h.routedModelEntries(out)
 	return out
 }
 
@@ -595,6 +628,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// bareModel 用于选号/粘性/出站 body 重写（前缀是网关侧路由协议，上游只认裸名）。
 	// 裸名 → ("cn", 原串)，CN 现状零回归。
 	realm, bareModel, realmExplicit := resolveModelDetail(peek.Model)
+	// models.routes 有序路由：裸名（未写前缀）且非 auto 时按规则改写域/模型；
+	// 改写后按新名字做 hidden 检查与选号。命中即视为显式指定域，不再跨域回退。
+	if nr, nb, routed := h.applyModelRoute(realm, bareModel, realmExplicit); routed {
+		realm, bareModel, realmExplicit = nr, nb, true
+		log.Printf("INFO: [server] model route applied: %s -> %s:%s", peek.Model, realm, bareModel)
+	}
 	modelRate := ""
 	if h.cfg.Upstream != nil {
 		modelRate = h.cfg.Upstream.ModelRate(realm, bareModel)
@@ -621,6 +660,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIErrorHint(w, http.StatusBadRequest, "model_unavailable",
 			"model is hidden by gateway configuration, try another model", "")
 		st.status = http.StatusBadRequest
+		st.outcome = reqlog.OutcomeHTTPError
+		return
+	}
+
+	// 11140 风控连坐暂停：该域短窗多号被上游限制，派发暂停期内快速失败
+	// （503 + Retry-After），不再把健康号送进同一波风控。
+	if d := h.restrict.remaining(realm); d > 0 {
+		secs := int(d.Seconds() + 0.999)
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		writeOpenAIErrorHint(w, http.StatusServiceUnavailable, "upstream_restricted",
+			fmt.Sprintf("upstream account restriction wave on realm %s; dispatch paused for %ds", realm, secs),
+			"several accounts on this realm were restricted by upstream (11140) within a short window; wait for the hold to expire")
+		st.status = http.StatusServiceUnavailable
 		st.outcome = reqlog.OutcomeHTTPError
 		return
 	}
@@ -688,6 +743,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			unbindSticky()
 		}
 	}
+	// convID 会话 id（下面的会话头族章节赋值），先声明供 recordAttempt 闭包捕获，
+	// 让用量桶带上会话维度（会话成本归集用）。
+	var convID string
+
 	// ttfb 首 token 等待（仅流式有观测；非流式传 0 = 无观测，速率不扣减）。
 	// 显式入参而不是读 st.ttfb：后者在流式分支里是**调用之后**才赋值的，
 	// 靠顺序传递会让将来重排代码时静默把速率算回旧的错口径。
@@ -752,6 +811,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				HasLatency:       delta.HasLatencyMs,
 				TokensPerSecond:  delta.TokensPerSecond,
 				HasTPS:           delta.HasTokensPerSecond,
+				ConvID:           convID,
 			}, delta.HasTotalTokens || delta.HasCompletionTokens || delta.HasPromptTokens)
 		}
 	}
@@ -795,7 +855,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// the upstream prompt_cache_key degrades into one constant per account and
 	// every client on that account ends up sharing a single, constantly evicted
 	// prefix-cache slot.
-	convID := session.ResolveConversationID(body)
+	convID = session.ResolveConversationID(body)
 	if convID == "" {
 		convID = sessKey
 	}
@@ -817,6 +877,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	chatMeta.TraceID = r.Header.Get("X-Trace-ID")
 
+	// queueWaited 本次请求是否已为 6020 渠道排队在网关内等过一轮（只等一次，防止
+	// 反复排队把请求挂死）。
+	queueWaited := false
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
 		var acct *auth.Auth
@@ -906,6 +969,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		// 账号级出站节拍（pool.min_dispatch_interval / jitter）：同一账号两次出站
+		// 至少间隔 gap+抖动。只做整形：排队超过 max_wait 就放弃本轮节拍直接出站。
+		h.cfg.Pool.DispatchWait(r.Context(), acct.UID)
 		// 客户端 IP 按请求传递（PassthroughIP 开启时注入；消除共享字段竞态）。
 		attemptStarted := time.Now()
 		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta)
@@ -1047,6 +1113,31 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 按 SDK 退避重试即可；等待窗口过去渠道恢复即成功。
 			if kind == upstream.ErrUpstreamBusy {
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+				lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody), RetryAfter: uerr.RetryAfter}
+				// 6020/6021 排队内等待：上游明示 retry_after（6020 data.retry_after / 429 头）
+				// 时在网关内等一轮再试一次同账号（不罚号、不换号），上限 busy_wait_seconds。
+				// 等待不算换号（i-- 把槽位还给真正的尝试）；只等一次，第二次仍排队就按
+				// fail-fast 透传。
+				if h.cfg.BusyWaitMax > 0 && !queueWaited && uerr.RetryAfter > 0 {
+					d := uerr.RetryAfter
+					if d > h.cfg.BusyWaitMax {
+						d = h.cfg.BusyWaitMax
+					}
+					log.Printf("queue-wait: model=%s realm=%q acct=%s upstream queued (retry_after=%s), waiting %s then retry once",
+						bareModel, realm, logfmt.Label(acct.UID, acct.Nickname), uerr.RetryAfter.Round(time.Millisecond), d.Round(time.Millisecond))
+					if sleepCtx(r.Context(), d) {
+						queueWaited = true
+						fail(acct.UID)
+						delete(tried, acct.UID)
+						i--
+						continue
+					}
+					// 客户端已断连：不必再等，直接结束。
+					fail(acct.UID)
+					st.status = http.StatusServiceUnavailable
+					st.outcome = reqlog.OutcomeInterrupted
+					return
+				}
 				fail(acct.UID)
 				msg := string(respBody)
 				if strings.TrimSpace(msg) == "" {
@@ -1063,6 +1154,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody), RetryAfter: uerr.RetryAfter}
 			h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
 			fail(acct.UID)
+			// 11140 风控连坐保护：命中即停手（换下一个号等于把它也送进风控），
+			// 同域短窗多号被限 → 该域暂停派发一段时间（restrict.go）。
+			if h.noteRestriction(acct, kind, string(respBody)) {
+				break
+			}
 			// WAF IP 级 fail-fast（优先于 rotateBackoff 退避——IP 级拦截时退避无意义）：
 			// 该次 WAF 403 喂入 IP 级状态机，若激活（短窗多号命中，IP 被拦而非账号）
 			// 则立即终止轮转——继续换号只会把请求放大 MaxRotate 倍打同一出口 IP，
@@ -1082,6 +1178,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if peek.Stream {
 			// 流式：透传结束后立即关闭上游 body，避免 defer 在轮转场景下堆积 fd。
 			st.status = http.StatusOK
+			if !h.narrationOff() {
+				// 预告式收尾救援：带工具上下文的 stream 在 finish_reason=stop、正文
+				// 停在预告句（冒号/承诺句）时同步续写，续写段接在同一条 SSE 流里。
+				rc = newNarrationReader(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc)
+			}
 			stats := newChatStatsReaderSince(rc, st.start)
 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
 			// hint 字段（hintFn 惰性求值——正常流零开销，只有真撞到 error 帧才
@@ -1097,7 +1198,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				return h.hintContext(bareModel, reqHasImage)
 			}), upstream.WithErrorFrameObserver(func(payload string) { errFrame = payload }),
 				upstream.WithMarkupRepair(repair))
+			zeroRetry := false
 			switch {
+			case upstream.IsZeroLengthOutputError(sErr):
+				// 零输出守卫：上游 200 流正文/思考/工具调用全空且 finish_reason=length。
+				// StreamHint 已把整条流扣在手里、客户端一个字节都没收到，可以直接换号重发。
+				// 不是账号的过错（不罚号、不记成功），也不绑粘性。
+				zeroRetry = true
+				log.Printf("WARN: [server] stream acct=%s model=%s: zero-output stream (finish_reason=length), retrying another account",
+					logfmt.Label(acct.UID, acct.Nickname), bareModel)
 			case upstream.IsEmptyStreamError(sErr):
 				// 上游 200 但空流（0 有效帧）：StreamHint 已写 error 帧 + [DONE]
 				// 兜底（HTTP 头已发出只能 200），但这是上游缺陷不是成功——日志/
@@ -1115,6 +1224,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 整个会话钉在它身上，后续每轮都失败。
 				kind := upstream.FrameKind(errFrame)
 				h.applyErrorPolicy(acct.UID, kind, errFrame, bareModel, nil)
+				// 11140 连坐保护：流内 error 帧同样计入（停手语义在 HTTP 已 200 后
+				// 无法换号，但连坐计数/该域暂停仍要记）。
+				h.noteRestriction(acct, kind, errFrame)
 				st.status = http.StatusServiceUnavailable
 				st.outcome = reqlog.OutcomeStreamError
 				log.Printf("WARN: [server] stream acct=%s model=%s: upstream error frame kind=%s payload=%s",
@@ -1128,10 +1240,29 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if sessKey != "" && h.cfg.Session != nil {
 					h.cfg.Session.Bind(sessKey, acct.UID)
 				}
+			case stats.FinishReason() == "abort" || stats.FinishReason() == "aborted":
+				// 上游以 HTTP 200 + finish_reason=abort 结束（截断/中止）：
+				// 不算成功、不绑粘性；客户端仍已收到 200 流，按流失败记账。
+				st.finishReason = stats.FinishReason()
+				if r.Context().Err() != nil {
+					st.outcome = reqlog.OutcomeInterrupted
+				} else {
+					st.outcome = reqlog.OutcomeStreamError
+				}
 			default:
 				// 真成功：这一跳读完且上游没有报错，才记成功并让粘性跟上。
+				st.finishReason = stats.FinishReason()
 				st.outcome = reqlog.OutcomeSuccess
 				h.cfg.Pool.NoteSuccess(acct.UID)
+				// 延迟感知选号（latency.go）：只在流式成功时记 TTFB——非流式的
+				// TTFB 实为全部生成耗时，量纲不同，混入会污染信号。
+				if d := stats.TTFB(); d > 0 {
+					ms := d.Milliseconds()
+					if ms < 1 {
+						ms = 1 // 亚毫秒往返（本机/回环）也记一个最小样本，不吞掉
+					}
+					h.cfg.Pool.NoteLatency(acct.UID, ms)
+				}
 				// 11102 负缓存清命：该账号该模型实测成功，立即解除避让（不必等 TTL 到期）。
 				// BlockModelClear 按 "11102" reason 前缀识别，只清 11102 条目、不碰 6004 独立冷却。
 				h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
@@ -1140,6 +1271,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if sessKey != "" && h.cfg.Session != nil {
 					h.cfg.Session.Bind(sessKey, acct.UID)
 				}
+			}
+			if zeroRetry {
+				// 零输出守卫重试：客户端还没收到任何字节，换下一个账号重发同一个请求。
+				rc.Close()
+				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
+				if i+1 >= h.cfg.MaxRotate || !rotateBackoff(i, r.Context()) {
+					writeOpenAIError(w, http.StatusBadGateway, "upstream_parse",
+						"upstream returned empty output (finish_reason=length)")
+					st.status = http.StatusBadGateway
+					st.outcome = reqlog.OutcomeStreamError
+					return
+				}
+				continue
 			}
 			credit, hasCredit := stats.Credit()
 			if hit, miss, ok := stats.CacheTokens(); ok {
@@ -1176,6 +1320,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if total, tok := stats.TotalTokens(); tok && total > 0 {
 					h.cfg.Pool.NoteModelCost(acct.UID, bareModel, credit, total)
 				}
+			}
+			// 模型窗口额度避让：上游在 usage.quota 里给出该 (账号, 模型) 24h 窗口的
+			// 已用百分比，达到 pool.model_quota_skip_percent 就主动停车到窗口重置
+			// （不用先撞一次 6004）。
+			if _, pct, resetAt, ok := stats.Quota(); ok {
+				h.cfg.Pool.NoteModelQuota(acct.UID, bareModel, pct, resetAt)
 			}
 			rc.Close()
 			return

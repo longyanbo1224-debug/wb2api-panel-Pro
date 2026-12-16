@@ -21,6 +21,24 @@ type Snapshot struct {
 	SanitizeFingerprints bool          // 出站请求体指纹脱敏
 	RecordClientInfo     bool          // 请求日志是否记录调用来源（客户端 IP / UA）
 	HiddenModels         map[string]struct{} // 精确隐藏的模型 id（已归一化为 "cn:x"/"global:x" 全量形式）；nil = 不隐藏
+	// RestrictionHold 11140 风控连坐的按域暂停派发时长（upstream.restriction_hold_seconds）。
+	RestrictionHold time.Duration
+	// ModelRoutes 模型路由表（config models.routes）：按数组顺序首条命中，把客户端发的
+	// 裸模型名改写到目标域/模型。只对未写 cn:/global: 前缀的裸名生效。nil = 不路由。
+	ModelRoutes []ModelRoute
+	// NarrationOff 关闭预告式收尾救援（features.narration_enabled=false）。
+	// 默认 false（开启），与上游 livecfg 口径一致。
+	NarrationOff bool
+}
+
+// ModelRoute 一条模型路由：客户端裸模型名匹配 Match（支持 * / ? 通配，大小写不敏感）
+// 时改用 Target。Target 可带 cn: / global: 前缀锁定域，也可不带前缀只换名。
+// OverrideCatalog=true 时即使目标域目录里已有同名裸模型也强制改写；false 时只在目录里
+// 没有该名字时才生效（兜底规则不劫持既有模型）。
+type ModelRoute struct {
+	Match           string `json:"match"`
+	Target          string `json:"target"`
+	OverrideCatalog bool   `json:"override_catalog,omitempty"`
 }
 
 // Holder 原子持有当前快照。

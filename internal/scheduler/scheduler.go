@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/auth"
+	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/balance"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/logfmt"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/pool"
+	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/taskhist"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/upstream"
 )
 
@@ -62,10 +64,20 @@ type Config struct {
 	// panel 在 scheduler 之后构造，用 SetGrowthHook 事后挂载；nil 时到点跳过。
 	GrowthHook func()
 
+	// Balance 余额采样记录器（可为 nil = 不采样）。采样点挂在 RunBalanceRefreshNow
+	// 成功之后：那里已拿到新鲜余额，不额外打上游。Recorder 内部按 30 分钟节流。
+	Balance *balance.Recorder
+
 	// TaskSweepHook 任务补领清扫回调（panel.RunTaskSweepOnce：把「已达标未领」
 	// 的任务奖励领掉，不跑任何行为链路）。与 GrowthHook 同款延迟挂载；nil 时
 	// ticker 到点跳过。见 issue #174：成长队列与「一键完成」都不负责这条补领链路。
 	TaskSweepHook func()
+
+	// MakeupCardsPerRound 每轮连登补签最多用几张补签卡；0 = 不限。
+	MakeupCardsPerRound int
+
+	// TaskHistory 账号任务结构化历史（nil = 不记录）。
+	TaskHistory *taskhist.Store
 }
 
 // Scheduler 调度器。
@@ -97,7 +109,20 @@ type Scheduler struct {
 	// 供面板「到期提醒」标注数据年龄：卡片展示的是这份快照，必须让年龄可读，
 	// 否则界面 5 秒轮询会让人误以为数据也是 5 秒级新鲜。
 	lastBalanceRefresh atomic.Int64
+
+	// makeupPerRound 每轮连登补签最多消耗几张补签卡（0 = 不限）。
+	makeupPerRound atomic.Int64
+
+	// balanceRunMu / balanceRunning 余额刷新单飞：后台周期与面板手动刷新
+	// 同时触发时只跑一轮，后来者等这一轮结束（拿到同一批新鲜快照），不重复打上游。
+	balanceRunMu   sync.Mutex
+	balanceRunning chan struct{}
 }
+
+// maintenanceAccountGap 维护类批量请求（签到 / 保活 / 余额刷新）的账号间间隔。
+// 上游对同 IP 有爆发限流（17 个账号瞬时并发或紧循环曾在 09:00/22:00 触发
+// 429 Too Many Requests、整批过半失败）。串行化并摊开后不再触发。测试可置 0。
+var maintenanceAccountGap = 600 * time.Millisecond
 
 // New 构建。
 func New(cfg Config) *Scheduler {
@@ -116,13 +141,31 @@ func New(cfg Config) *Scheduler {
 	if len(cfg.BlackcatHours) == 0 {
 		cfg.BlackcatHours = []int{23}
 	}
-	return &Scheduler{
+	if cfg.MakeupCardsPerRound < 0 {
+		cfg.MakeupCardsPerRound = 0
+	}
+	s := &Scheduler{
 		cfg:           cfg,
 		adoptTried:    make(map[string]string),
 		rearmSchedule: make(chan struct{}, 1),
 		rearmBalance:  make(chan struct{}, 1),
 		rearmSweep:    make(chan struct{}, 1),
 	}
+	s.makeupPerRound.Store(int64(cfg.MakeupCardsPerRound))
+	return s
+}
+
+// SetMakeupCardsPerRound 热更新每轮补签卡上限（0 = 不限）。
+func (s *Scheduler) SetMakeupCardsPerRound(n int) {
+	if n < 0 {
+		n = 0
+	}
+	s.makeupPerRound.Store(int64(n))
+}
+
+// MakeupCardsPerRound 返回当前每轮补签卡上限（0 = 不限）。
+func (s *Scheduler) MakeupCardsPerRound() int {
+	return int(s.makeupPerRound.Load())
 }
 
 // ExpiringSoonWindow 返回当前快过期路由窗口（读取时与热配置写在 schedMu 下同步）。
@@ -466,6 +509,7 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 func (s *Scheduler) RunCheckinNow() {
 	expiringSoon := s.ExpiringSoonWindow()
 	includeDisabled := s.includeDisabledInTasks()
+	first := true
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled && !includeDisabled {
 			continue
@@ -480,6 +524,10 @@ func (s *Scheduler) RunCheckinNow() {
 		if a.IsGlobal() {
 			continue
 		}
+		if !first {
+			time.Sleep(maintenanceAccountGap) // 账号间节流：避免同 IP 爆发 429
+		}
+		first = false
 		// 企业版无签到体系：上游对 POST /v2/billing/meter/daily-checkin 直接
 		// 400 code 10001「企业账号不支持该操作」。跳过签到，但**不 continue**——
 		// 下方余额查询照常跑（企业额度走 get-enterprise-user-usage 口径，且是
@@ -490,8 +538,10 @@ func (s *Scheduler) RunCheckinNow() {
 				if upstream.IsAlreadyCheckin(err) {
 					s.cfg.Pool.NoteCheckinDone(st.UID)
 					log.Printf("checkin %s: 今天已签到（幂等）", logfmt.Label(st.UID, st.Nickname))
+					s.noteHistory(a, taskhist.TaskCheckin, taskhist.TriggerSchedule, taskhist.StatusAlready, nil, "今天已签到（幂等）")
 				} else {
 					log.Printf("checkin %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+					s.noteHistory(a, taskhist.TaskCheckin, taskhist.TriggerSchedule, taskhist.StatusFailed, err, "")
 				}
 				// 其余业务错误也继续走余额查询
 			} else {
@@ -499,6 +549,7 @@ func (s *Scheduler) RunCheckinNow() {
 				// 重复触发时出现），成功也落一行。
 				s.cfg.Pool.NoteCheckinDone(st.UID)
 				log.Printf("checkin %s: 签到成功", logfmt.Label(st.UID, st.Nickname))
+				s.noteHistory(a, taskhist.TaskCheckin, taskhist.TriggerSchedule, taskhist.StatusOK, nil, "签到成功")
 			}
 		}
 		// 分桶查余额：配置窗口内的积分单独标记，同时记录最早未来到期批次与
@@ -574,8 +625,10 @@ func (s *Scheduler) runActivity(ctx context.Context) {
 		cid := fmt.Sprintf("wb2api-%d", time.Now().UnixMilli())
 		if err := s.cfg.Upstream.ReportChatActivity(a, cid, ""); err != nil {
 			log.Printf("activity %s: %v", logfmt.Label(a.UID, a.Nickname), err)
+			s.noteHistory(a, taskhist.TaskActivity, taskhist.TriggerSchedule, taskhist.StatusFailed, err, "")
 			continue
 		}
+		s.noteHistory(a, taskhist.TaskActivity, taskhist.TriggerSchedule, taskhist.StatusOK, nil, "活跃上报成功")
 		s.checkActivityStreak(a) // 上报成功 → 回读 streak 自检
 		s.verifyHeatmapScored(a) // 上报成功 → 回读热力墙，确认当天真的计分
 	}
@@ -675,6 +728,7 @@ var lowBalanceWarnThreshold int64 = 1000
 // 刷新成功 → ClearSessionDead 清计数（错误判定的账号有复活路径）。
 func (s *Scheduler) RunKeepaliveNow() {
 	includeDisabled := s.includeDisabledInTasks()
+	first := true
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled && !includeDisabled {
 			continue
@@ -683,6 +737,10 @@ func (s *Scheduler) RunKeepaliveNow() {
 		if a == nil || a.RefreshTokenValue() == "" {
 			continue
 		}
+		if !first {
+			time.Sleep(maintenanceAccountGap) // 账号间节流：避免同 IP 爆发 429
+		}
+		first = false
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
 			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
 			var ue *upstream.Error
@@ -721,9 +779,31 @@ func poolExpiryBuckets(in []upstream.ExpiryBucket) []pool.ExpiryBucket {
 // 但不做签到、不刷新 token——只让"积分"这个观测量保持新鲜。
 // 供两类入口复用：后台周期任务（StartBalanceRefresh）与面板手动全量刷新。
 func (s *Scheduler) RunBalanceRefreshNow() {
-	var wg sync.WaitGroup
+	// 单飞：同一时刻只跑一轮余额刷新。后台周期刷新与面板「刷新」按钮可能同时
+	// 触发，后来者等这一轮跑完直接返回（拿到的是同一批新鲜快照）。
+	s.balanceRunMu.Lock()
+	if ch := s.balanceRunning; ch != nil {
+		s.balanceRunMu.Unlock()
+		<-ch
+		return
+	}
+	ch := make(chan struct{})
+	s.balanceRunning = ch
+	s.balanceRunMu.Unlock()
+	defer func() {
+		s.balanceRunMu.Lock()
+		s.balanceRunning = nil
+		close(ch)
+		s.balanceRunMu.Unlock()
+	}()
+
 	expiringSoon := s.ExpiringSoonWindow()
 	includeDisabled := s.includeDisabledInTasks()
+	type balanceTarget struct {
+		st pool.Status
+		a  *auth.Auth
+	}
+	var targets []balanceTarget
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled && !includeDisabled {
 			continue
@@ -732,16 +812,38 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 		if a == nil {
 			continue
 		}
+		targets = append(targets, balanceTarget{st: st, a: a})
+	}
+
+	// 并发 3 + 起跑节拍（相邻请求仍相隔 maintenanceAccountGap）：保留 IP 级
+	// 防 429 的摊平节奏，同时让网络往返相互重叠——17 个账号从串行约 19s 降到约 11s。
+	const balanceWorkers = 3
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, balanceWorkers)
+	var paceMu sync.Mutex
+	var lastStart time.Time
+	for _, t := range targets {
 		wg.Add(1)
-		go func(a *auth.Auth, uid string) {
+		go func(t balanceTarget) {
 			defer wg.Done()
-			remain, total, expiring, earliestAt, earliestRemaining, buckets, err := s.cfg.Upstream.UserResourceSnapshot(a, expiringSoon)
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			paceMu.Lock()
+			if !lastStart.IsZero() {
+				if w := maintenanceAccountGap - time.Since(lastStart); w > 0 {
+					time.Sleep(w)
+				}
+			}
+			lastStart = time.Now()
+			paceMu.Unlock()
+
+			remain, total, expiring, earliestAt, earliestRemaining, buckets, err := s.cfg.Upstream.UserResourceSnapshot(t.a, expiringSoon)
 			if err != nil {
-				log.Printf("balance %s: %v", logfmt.Label(uid, a.Nickname), err)
+				log.Printf("balance %s: %v", logfmt.Label(t.st.UID, t.a.Nickname), err)
 				return
 			}
-			s.cfg.Pool.ReenableIfCredits(uid, remain, total)
-			s.cfg.Pool.SetCreditsSnapshot(uid, pool.CreditsSnapshot{
+			s.cfg.Pool.ReenableIfCredits(t.st.UID, remain, total)
+			s.cfg.Pool.SetCreditsSnapshot(t.st.UID, pool.CreditsSnapshot{
 				Remain:            remain,
 				Total:             total,
 				Expiring:          expiring,
@@ -749,7 +851,18 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 				EarliestRemaining: earliestRemaining,
 				ExpiryBuckets:     poolExpiryBuckets(buckets),
 			})
-		}(a, st.UID)
+			// 余额趋势采样（internal/balance）：Recorder 内部按 30 分钟节流，多数刷新
+			// 周期不会落点；存量为空（0）或接口失败时 return 掉，不留假点。
+			if s.cfg.Balance != nil {
+				s.cfg.Balance.SetName(t.st.UID, t.a.Nickname)
+				if t.st.Realm != "" {
+					s.cfg.Balance.SetRealm(t.st.UID, t.st.Realm)
+				}
+				if s.cfg.Balance.Add(t.st.UID, remain) {
+					log.Printf("balance-sample %s: credits=%d", logfmt.UID8(t.st.UID), remain)
+				}
+			}
+		}(t)
 	}
 	wg.Wait()
 	s.lastBalanceRefresh.Store(time.Now().UnixNano())

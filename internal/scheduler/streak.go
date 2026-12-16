@@ -116,41 +116,53 @@ func compactJSON(raw json.RawMessage) string {
 // 边界取 max(当月 1 号, launch_date)——跨月/上线前的日期补了不计分。
 // 无卡、无漏签、查询失败均静默（不影响主流程）。
 func (s *Scheduler) makeupBoundary(a *auth.Auth) {
-	full, err := s.cfg.Upstream.GrowthStreakFull(a)
-	if err != nil || full.MakeupCards.Balance <= 0 {
-		return
+	limit := s.MakeupCardsPerRound()
+	if limit <= 0 {
+		limit = makeupHardCapPerRound
 	}
-	snap, err := s.cfg.Upstream.HeatmapSnapshot(a)
-	if err != nil || !snap.TodayFound {
-		return
-	}
-	// 锚点：今日已计分则今天，否则昨日（连登段此时止于昨天）。
-	anchor := snap.TodayDate
-	if snap.TodayScore <= 0 {
-		if t, err := time.Parse("2006-01-02", snap.TodayDate); err == nil {
-			anchor = t.AddDate(0, 0, -1).Format("2006-01-02")
+	used := 0
+	for used < limit {
+		full, err := s.cfg.Upstream.GrowthStreakFull(a)
+		if err != nil || full.MakeupCards.Balance <= 0 {
+			return
 		}
-	}
-	notBefore := monthStart(anchor)
-	if launch := strings.TrimSpace(full.LaunchDate); launch != "" {
-		if len(launch) > 10 {
-			launch = launch[:10]
+		snap, err := s.cfg.Upstream.HeatmapSnapshot(a)
+		if err != nil || !snap.TodayFound {
+			return
 		}
-		if launch > notBefore {
-			notBefore = launch
+		// 锚点：今日已计分则今天，否则昨日（连登段此时止于昨天）。
+		anchor := snap.TodayDate
+		if snap.TodayScore <= 0 {
+			if t, err := time.Parse("2006-01-02", snap.TodayDate); err == nil {
+				anchor = t.AddDate(0, 0, -1).Format("2006-01-02")
+			}
 		}
+		notBefore := monthStart(anchor)
+		if launch := strings.TrimSpace(full.LaunchDate); launch != "" {
+			if len(launch) > 10 {
+				launch = launch[:10]
+			}
+			if launch > notBefore {
+				notBefore = launch
+			}
+		}
+		target := upstream.MakeupTarget(anchor, full.Streak.Days, snap, full.Streak.MakeupDates, notBefore)
+		if target == "" {
+			return
+		}
+		if err := s.cfg.Upstream.UseMakeupCard(a, target); err != nil {
+			log.Printf("streak-bonus %s: 补签 %s 失败: %v", logfmt.Label(a.UID, a.Nickname), target, err)
+			return
+		}
+		used++
+		log.Printf("streak-bonus %s: ★ 已用补签卡补签 %s（连登 %d→%d 天）",
+			logfmt.Label(a.UID, a.Nickname), target, full.Streak.Days, full.Streak.Days+1)
 	}
-	target := upstream.MakeupTarget(anchor, full.Streak.Days, snap, full.Streak.MakeupDates, notBefore)
-	if target == "" {
-		return
-	}
-	if err := s.cfg.Upstream.UseMakeupCard(a, target); err != nil {
-		log.Printf("streak-bonus %s: 补签 %s 失败: %v", logfmt.Label(a.UID, a.Nickname), target, err)
-		return
-	}
-	log.Printf("streak-bonus %s: ★ 已用补签卡补签 %s（连登 %d→%d 天）",
-		logfmt.Label(a.UID, a.Nickname), target, full.Streak.Days, full.Streak.Days+1)
 }
+
+// makeupHardCapPerRound 每轮补签的硬上限：配置 0（不限）时的兜底，
+// 防上游返回异常数据导致死循环。
+const makeupHardCapPerRound = 30
 
 // monthStart 返回 date 所在月 1 号（"YYYY-MM-DD"）；解析失败时原样返回
 // （MakeupTarget 拿不到合法边界就不补，宁可不补也不乱补）。

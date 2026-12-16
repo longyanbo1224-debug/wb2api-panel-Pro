@@ -46,6 +46,11 @@ docs/
 /login.exe
 /credit.exe
 
+# 本地日志与滚动备份的旧二进制（构建/重启脚本产物）
+*.log
+/wb2api.exe.old
+/wb2api.exe.new
+
 # 本地验证工具（判据逆向过程脚本，结论沉淀于 data/desktop-task-protocol.md）
 /cmd/desktopverify*/
 *.zip

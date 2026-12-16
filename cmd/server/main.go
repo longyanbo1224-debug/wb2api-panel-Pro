@@ -32,13 +32,15 @@ import (
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/reqlog"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/scheduler"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/server"
+	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/taskhist"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/session"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/upstream"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/usage"
+	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/balance"
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.16.1-panel"
+const appVersion = "1.16.2"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -136,6 +138,12 @@ func main() {
 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(cfg.Pool.PreferExpiring)
 	p.SetCrossDomainFallback(cfg.Pool.CrossDomainFallback) // 裸名跨域回退（issue #135，默认关闭）
+	// 第二阶段（保号 / 额度避让 / 出站节拍）：缺省全部关闭（零回归）。
+	p.SetReserveCredits(cfg.Pool.ReserveCredits)
+	p.SetReserveCreditsSoft(cfg.Pool.ReserveCreditsSoft)
+	p.SetDailyCreditLimit(cfg.Pool.DailyCreditLimit)
+	p.SetModelQuotaSkipPercent(cfg.Pool.ModelQuotaSkipPercent)
+	p.SetDispatchGate(cfg.MinDispatchIntervalDur, cfg.MinDispatchJitterDur, cfg.DispatchMaxWaitDur)
 	_ = p.SetScheduling(cfg.Pool.Strategy, cfg.Pool.AccountOrder)
 
 	// 会话粘性路由（可配关闭）。
@@ -217,6 +225,24 @@ func main() {
 	// 回落仓库内嵌种子；models.dev 按需拉取成功后原子写回。
 	upstream.SetModelCatalogPath(stateSibling(cfg.StateFile, "model.json"))
 
+	// 余额趋势采样（internal/balance）：定时记录各账号积分水位（与请求驱动的 usage
+	// 分开），落盘 data/balance_history.json。采样点由 scheduler 的余额刷新成功路径写入。
+	balPath := stateSibling(cfg.StateFile, "balance_history.json")
+	bal := balance.New(balPath)
+	bal.Start()
+	defer bal.Stop()
+	log.Printf("[balance] 余额趋势采样已启用: %s (%s)", balPath, bal.Describe())
+
+	// 账号每日任务结构化历史（签到/活跃/旅行/成长/清扫一行一次真实尝试）。
+	thPath := stateSibling(cfg.StateFile, "task_history")
+	taskHist := taskhist.Open(thPath, taskhist.DefaultDays, taskhist.DefaultMaxLines)
+	if taskHist != nil {
+		log.Printf("[taskhist] 任务历史已启用: %s", thPath)
+		if err := taskHist.Err(); err != nil {
+			log.Printf("[taskhist] 初始化异常: %v", err)
+		}
+	}
+
 	sch := scheduler.New(scheduler.Config{
 		Pool:           p,
 		Upstream:       up,
@@ -236,6 +262,9 @@ func main() {
 		GrowthDisabled:     !cfg.Schedule.GrowthEnabled,
 		// 保号类四任务是否覆盖禁用账号（缺省 false = 禁用即跳过，保持既有行为）。
 		IncludeDisabledInTasks: cfg.Schedule.IncludeDisabledInTasks,
+		Balance:                bal,
+		MakeupCardsPerRound:    cfg.Schedule.MakeupCardsPerRound,
+		TaskHistory:            taskHist,
 	})
 	switch {
 	case !cfg.Schedule.CheckinEnabled:
@@ -291,6 +320,9 @@ func main() {
 		SanitizeFingerprints: cfg.Features.SanitizeBlacklistFingerprints,
 		RecordClientInfo:     cfg.Logging.RequestClientInfo,
 		HiddenModels:         livecfg.NormalizeHiddenModels(cfg.Models.Hidden),
+		ModelRoutes:          cfg.Models.Routes,
+		RestrictionHold:      cfg.RestrictionHoldDur,
+		NarrationOff:         !cfg.Features.NarrationEnabled,
 	})
 	// 用量记录器：与 state 文件同目录，随 state_file 配置一起搬移。
 	// datapath 由 state 文件路径推出，避免再加一个配置项。
@@ -324,13 +356,16 @@ func main() {
 	up.SetCreditObserver(creditHist.Observe)
 	log.Printf("[credithist] 积分历史已启用: %s", stateSibling(cfg.StateFile, "credit-history.json"))
 
+	var h *server.Handler
 	pn := panel.New(panel.Config{
 		Pool:        p,
 		Usage:       rec,
+		Balance:     bal,
 		RequestLog:  requestLog,
 		Upstream:    up,
 		Scheduler:   sch,
 		AuthDir:     cfg.AuthDir,
+		DataDir:     filepath.Dir(cfg.StateFile),
 		APIKey:      cfg.APIKey,
 		RedisMode:   redisMode,
 		StickyCount: sessCount,
@@ -351,6 +386,20 @@ func main() {
 		},
 		// 积分历史账本（只读展示；写入由上面的余额观察者完成）。
 		CreditHistory: creditHist,
+		// 任务结构化历史（只读展示）。
+		TaskHistory: taskHist,
+		// 11140 连坐全域暂停：状态查询与手动解除（handler 在下方创建，闭包延迟取用）。
+		ReleaseRestriction: func() {
+			if h != nil {
+				h.ReleaseRestriction()
+			}
+		},
+		RestrictionRemaining: func(realm string) time.Duration {
+			if h == nil {
+				return 0
+			}
+			return h.RestrictionRemaining(realm)
+		},
 	})
 	// 成长任务队列每日自动执行（与「执行全部待办」同管线）：Sequential 族零点解锁后
 	// 无需手动扫描；hook 返回即启动（异步执行），已在跑时内部跳过。
@@ -361,7 +410,7 @@ func main() {
 	log.SetOutput(io.MultiWriter(os.Stderr, pn.Logs()))
 	server.SetChatLogOutput(io.MultiWriter(os.Stdout, pn.Logs()))
 
-	h := server.NewHandler(server.Config{
+	h = server.NewHandler(server.Config{
 		Pool:         p,
 		Upstream:     up,
 		APIKey:       cfg.APIKey,
@@ -369,7 +418,13 @@ func main() {
 		StickyCount:  sessCount,
 		RedisMode:    redisMode,
 		SoftCooldown: cfg.SoftRateDur,
-		Panel:        pn,
+		// 11140 风控连坐：按域暂停派发时长（upstream.restriction_hold_seconds）。
+		RestrictionHold: cfg.RestrictionHoldDur,
+		// 6020 渠道排队时网关内等一轮的上限（upstream.busy_wait_seconds）。
+		BusyWaitMax: cfg.BusyWaitDur,
+		// 预告式收尾救援（features.narration_enabled）；运行期以 livecfg 为准。
+		NarrationEnabled: cfg.Features.NarrationEnabled,
+		Panel:           pn,
 		Live:         live,
 		Usage:        rec,
 		RequestLog:   requestLog,
@@ -383,6 +438,8 @@ func main() {
 		// 模型黑名单原始条目；运行期以 livecfg 快照为准（热生效），此处供
 		// Live 为 nil 的裸用/测试路径。
 		ModelsHidden: cfg.Models.Hidden,
+		// 模型路由原始条目（models.routes）；运行期以 livecfg 快照为准。
+		ModelsRoutes: cfg.Models.Routes,
 		// 任务模式不注册 /v1 反代路由（手机端 App / 单机只做签到任务）。
 		TaskOnly: taskOnly,
 	})
@@ -578,6 +635,9 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		SanitizeFingerprints: newCfg.Features.SanitizeBlacklistFingerprints,
 		RecordClientInfo:     newCfg.Logging.RequestClientInfo,
 		HiddenModels:         livecfg.NormalizeHiddenModels(newCfg.Models.Hidden),
+		ModelRoutes:          newCfg.Models.Routes,
+		RestrictionHold:      newCfg.RestrictionHoldDur,
+		NarrationOff:         !newCfg.Features.NarrationEnabled,
 	})
 	up.SanitizeFingerprints.Store(newCfg.Features.SanitizeBlacklistFingerprints)
 	p.SetBreaker(newCfg.Pool.BreakerThreshold, newCfg.BreakerCooldownDur, newCfg.BreakerCooldownMaxD)
@@ -590,6 +650,11 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetWeights(newCfg.Pool.IdleWeightPerHour, newCfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(newCfg.Pool.PreferExpiring)
 	p.SetCrossDomainFallback(newCfg.Pool.CrossDomainFallback) // 裸名跨域回退热生效（issue #135）
+	p.SetReserveCredits(newCfg.Pool.ReserveCredits)
+	p.SetReserveCreditsSoft(newCfg.Pool.ReserveCreditsSoft)
+	p.SetDailyCreditLimit(newCfg.Pool.DailyCreditLimit)
+	p.SetModelQuotaSkipPercent(newCfg.Pool.ModelQuotaSkipPercent)
+	p.SetDispatchGate(newCfg.MinDispatchIntervalDur, newCfg.MinDispatchJitterDur, newCfg.DispatchMaxWaitDur)
 	_ = p.SetScheduling(newCfg.Pool.Strategy, newCfg.Pool.AccountOrder)
 	sch.SetExpiringSoonWindow(newCfg.ExpiringSoonDur)
 	sch.Reconfigure(
@@ -602,6 +667,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	sch.SetBalanceInterval(newCfg.BalanceRefreshInterval)
 	sch.SetTaskSweepInterval(newCfg.TaskSweepInterval)
 	sch.SetIncludeDisabledInTasks(newCfg.Schedule.IncludeDisabledInTasks)
+	sch.SetMakeupCardsPerRound(newCfg.Schedule.MakeupCardsPerRound)
 
 	return restartRequiredFields(newCfg), nil
 }

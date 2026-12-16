@@ -310,6 +310,9 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
 /* ── 配置表单 ─────────────────────────────────────────────────────── */
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 20px; }
 .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 0 16px; }
+.grid2 > :only-child, .grid3 > :only-child { grid-column: 1 / -1; }
+.grid2 .switch, .grid3 .switch { min-height: 34px; }
+.grid2 .fld, .grid3 .fld { min-width: 0; }
 @media (max-width: 860px) { .grid2, .grid3 { grid-template-columns: 1fr; } }
 fieldset { border: none; margin-bottom: 6px; }
 legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom: 10px; }
@@ -323,6 +326,46 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
 }
 .savebar .grow { flex: 1; }
 .restart-note { color: var(--warn); font-size: 12.5px; }
+
+/* ── 配置页排版：分节标题 + 卡片栅格（字段不再挤成参差不齐的长列）───── */
+#view-config .box > header { padding: 13px 18px; }
+#view-config .box .pad { padding: 16px 18px 18px; }
+#view-config .cfg-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 12px 14px; align-items: start;
+}
+#view-config .cfg-card {
+  border: 1px solid var(--line-soft); border-radius: 10px; background: var(--surface-2);
+  padding: 11px 13px; min-width: 0;
+}
+#view-config .cfg-card > .switch { padding: 0 0 8px; margin-bottom: 9px; border-bottom: 1px solid var(--line-soft); }
+#view-config .cfg-card > .switch:last-child { padding-bottom: 0; margin-bottom: 0; border-bottom: none; }
+#view-config .cfg-card label.fld { margin-bottom: 0; }
+#view-config .cfg-card label.fld + label.fld { margin-top: 10px; }
+#view-config .sec { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
+#view-config .sec:first-child { margin-top: 0; padding-top: 0; border-top: none; }
+#view-config .sec > h4 {
+  font-size: 11.5px; font-weight: 600; color: var(--ink-3); letter-spacing: .04em; margin: 0 0 10px;
+}
+#view-config .cfg-wide { grid-column: 1 / -1; }
+#view-config textarea {
+  font: 12.5px/1.6 var(--mono); color: var(--ink); background: var(--surface);
+  border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; width: 100%;
+  min-height: 84px; resize: vertical;
+}
+#view-config textarea:focus { outline: none; border-color: var(--accent); }
+#view-config .hint { line-height: 1.65; }
+#view-config .switch { padding: 2px 0; }
+#view-config .switch .lb { font-size: 13px; }
+#view-config .savebar {
+  margin-top: 4px; border: 1px solid var(--line-soft); border-radius: 11px;
+  position: sticky; bottom: 10px; z-index: 5; box-shadow: 0 8px 24px -18px rgba(0,0,0,.5);
+}
+@media (max-width: 760px) {
+  #view-config .cfg-grid { grid-template-columns: 1fr; }
+  #view-config .box .pad { padding: 13px; }
+  #view-config .savebar { bottom: 0; border-radius: 9px; }
+}
 
 /* ── 弹层 ─────────────────────────────────────────────────────────── */
 .veil { position: fixed; inset: 0; background: rgba(6,8,13,.62); backdrop-filter: blur(2px); display: none; z-index: 60; }
@@ -771,6 +814,8 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
               <option value="disabled">已禁用</option>
             </select>
           </label>
+          <button class="xs" id="btnBatchPause" title="暂停「当前筛选结果」中全部账号的选号（保留签到 / 保活）">批量暂停选号</button>
+          <button class="xs" id="btnBatchResume" title="恢复「当前筛选结果」中全部账号的选号">批量恢复选号</button>
           <button class="xs" id="btnRemarks">备注</button>
           <button class="xs" id="btnCheckinAll">全部签到</button>
           <button class="xs" id="btnTravelAll">旅行巡检</button>
@@ -849,6 +894,23 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <div class="d">扫描所有账号的成长任务与开学季待办，把没做的排成一列，一键执行。</div>
         </div>
         <div id="qcList"></div>
+      </div>
+      <div class="box" id="thBox">
+        <header>
+          <h3>任务历史 <span class="hint">结构化任务执行留痕，按时间倒序（最新 200 条）</span></h3>
+          <span class="grow"></span>
+          <span class="note" id="thNote"></span>
+          <input id="thUid" placeholder="UID 筛选" style="width:120px">
+          <input id="thTask" placeholder="任务码筛选" style="width:120px">
+          <button class="xs" id="btnTaskHist">刷新</button>
+        </header>
+        <div class="tbl-wrap">
+          <table class="acc">
+            <thead><tr><th>时间</th><th>账号</th><th>域</th><th>任务</th><th>触发</th><th>状态</th><th>备注</th></tr></thead>
+            <tbody id="thBody"><tr><td colspan="7" class="note">还没有记录</td></tr></tbody>
+          </table>
+        </div>
+        <div class="hint" style="padding:8px 14px">历史由每日任务执行（签到 / 活跃 / 成长扫描 / 一键完成等）写入 data/task-history.json，重启不丢。</div>
       </div>
     </section>
 
@@ -1015,11 +1077,28 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
 
     <!-- 配置 -->
     <section class="view" id="view-config" hidden>
+      <div class="box" id="accessBox">
+        <header>
+          <h3>客户端接入 <span class="hint">OpenAI 兼容端点 · 填进任何支持自定义 Base URL 的客户端</span></h3>
+          <span class="grow"></span>
+          <button type="button" class="xs" id="btnCopyCurl">复制 curl</button>
+        </header>
+        <div class="pad">
+          <div class="grid2">
+            <label class="fld"><span class="lb">Base URL</span>
+              <input id="accBaseUrl" readonly></label>
+            <label class="fld"><span class="lb">模型名（示例）</span>
+              <input id="accModel" readonly placeholder="cn:glm-5.2"></label>
+          </div>
+          <pre id="accCurl" style="white-space:pre-wrap;word-break:break-all;font-size:12px;margin:8px 0 6px"></pre>
+          <div class="hint">同一 Base URL 同时支持 /v1/chat/completions 与 /v1/models；API Key 即配置页里填的 api_key（未启用鉴权时留空即可）。</div>
+        </div>
+      </div>
       <form id="cfgForm">
         <div class="box">
           <header><h3>服务</h3><span class="grow"></span><span class="note" id="cfgPath"></span></header>
           <div class="pad">
-            <div class="grid2">
+            <div class="cfg-grid">
               <label class="fld"><span class="lb">监听地址</span>
                 <input name="listen" placeholder=":7863">
                 <span class="hint">改动需重启进程</span></label>
@@ -1027,205 +1106,273 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
                 <div class="inline"><input name="api_key" id="cfgKey" type="password" placeholder="留空 = 不鉴权">
                 <button type="button" class="xs" id="btnEye">显示</button></div>
                 <span class="hint">立即生效（含面板自身）</span></label>
+              <label class="fld"><span class="lb">单账号明细默认展示条数</span>
+                <input name="package_detail_limit" type="number" min="1" placeholder="5">
+                <span class="hint">积分构成页按最早到期展示，其余未用完包聚合</span></label>
             </div>
-            <label class="fld"><span class="lb">单账号明细默认展示条数</span>
-              <input name="package_detail_limit" type="number" min="1" placeholder="5">
-              <span class="hint">积分构成页按最早到期展示，其余未用完包聚合</span></label>
           </div>
         </div>
 
         <div class="box">
-          <header><h3>定时任务</h3></header>
+          <header><h3>定时任务</h3><span class="hint">按小时触发；到点后依次处理全部账号</span></header>
           <div class="pad">
-            <div class="grid2">
-              <div>
-                <div class="switch"><span class="lb">自动签到</span>
-                  <input type="checkbox" name="checkin_enabled"></div>
-                <label class="fld"><span class="lb">签到时点（小时，逗号分隔）</span>
-                  <input name="checkin_hours" placeholder="9, 21"></label>
-              </div>
-              <div>
-                <div class="switch"><span class="lb">Token 保活</span>
-                  <input type="checkbox" name="keepalive_enabled"></div>
-                <label class="fld"><span class="lb">保活时点（小时，逗号分隔）</span>
-                  <input name="keepalive_hours" placeholder="22"></label>
-              </div>
-            </div>
-            <div class="hr"></div>
-            <div class="grid2">
-              <div>
-                <div class="switch"><span class="lb">猫猫旅行</span>
-                  <input type="checkbox" name="travel_enabled"></div>
-                <label class="fld"><span class="lb">旅行时点（小时，逗号分隔）</span>
-                  <input name="travel_hours" placeholder="9, 21">
-                  <span class="hint">一趟派出 + 一趟领奖闭环</span></label>
-              </div>
-              <div>
-                <div class="switch"><span class="lb">活跃上报</span>
-                  <input type="checkbox" name="activity_enabled"></div>
-                <label class="fld"><span class="lb">上报时点（小时，逗号分隔）</span>
-                  <input name="activity_hours" placeholder="10">
-                  <span class="hint">点亮连登 + 解锁领养前置</span></label>
+            <div class="sec">
+              <h4>签到与保活</h4>
+              <div class="cfg-grid">
+                <div class="cfg-card">
+                  <div class="switch"><span class="lb">自动签到</span>
+                    <input type="checkbox" name="checkin_enabled"></div>
+                  <label class="fld"><span class="lb">签到时点（小时，逗号分隔）</span>
+                    <input name="checkin_hours" placeholder="9, 21"></label>
+                </div>
+                <div class="cfg-card">
+                  <div class="switch"><span class="lb">Token 保活</span>
+                    <input type="checkbox" name="keepalive_enabled"></div>
+                  <label class="fld"><span class="lb">保活时点（小时，逗号分隔）</span>
+                    <input name="keepalive_hours" placeholder="22"></label>
+                </div>
               </div>
             </div>
-            <div class="hr"></div>
-            <div class="grid2">
-              <div class="switch"><span class="lb">后台刷新余额</span>
-                <input type="checkbox" name="balance_refresh_enabled"></div>
-              <label class="fld"><span class="lb">刷新间隔（分钟）</span>
-                <input name="balance_refresh_minutes" type="number" min="1" placeholder="5"></label>
+            <div class="sec">
+              <h4>猫猫旅行与活跃</h4>
+              <div class="cfg-grid">
+                <div class="cfg-card">
+                  <div class="switch"><span class="lb">猫猫旅行</span>
+                    <input type="checkbox" name="travel_enabled"></div>
+                  <label class="fld"><span class="lb">旅行时点（小时，逗号分隔）</span>
+                    <input name="travel_hours" placeholder="9, 21">
+                    <span class="hint">一趟派出 + 一趟领奖闭环</span></label>
+                </div>
+                <div class="cfg-card">
+                  <div class="switch"><span class="lb">活跃上报</span>
+                    <input type="checkbox" name="activity_enabled"></div>
+                  <label class="fld"><span class="lb">上报时点（小时，逗号分隔）</span>
+                    <input name="activity_hours" placeholder="10">
+                    <span class="hint">点亮连登 + 解锁领养前置</span></label>
+                </div>
+              </div>
             </div>
-            <div class="hr"></div>
-            <div class="grid2">
-              <div class="switch"><span class="lb">成长任务自动执行</span>
-                <input type="checkbox" name="growth_enabled" checked></div>
-              <label class="fld"><span class="lb">执行时点（小时，逗号分隔）</span>
-                <input name="growth_hours" placeholder="1">
-                <span class="hint">每日到点自动「扫描 + 执行全部待办」（Sequential 任务链零点解锁后自动推进，建议零点后）</span></label>
+            <div class="sec">
+              <h4>余额、成长与清扫</h4>
+              <div class="cfg-grid">
+                <div class="cfg-card">
+                  <div class="switch"><span class="lb">后台刷新余额</span>
+                    <input type="checkbox" name="balance_refresh_enabled"></div>
+                  <label class="fld"><span class="lb">刷新间隔（分钟）</span>
+                    <input name="balance_refresh_minutes" type="number" min="1" placeholder="5"></label>
+                </div>
+                <div class="cfg-card">
+                  <div class="switch"><span class="lb">成长任务自动执行</span>
+                    <input type="checkbox" name="growth_enabled" checked></div>
+                  <label class="fld"><span class="lb">执行时点（小时，逗号分隔）</span>
+                    <input name="growth_hours" placeholder="1">
+                    <span class="hint">每日到点自动「扫描 + 执行全部待办」（Sequential 任务链零点解锁后自动推进，建议零点后）</span></label>
+                </div>
+                <div class="cfg-card">
+                  <div class="switch"><span class="lb">任务补领清扫</span>
+                    <input type="checkbox" name="task_sweep_enabled" checked></div>
+                  <label class="fld"><span class="lb">清扫间隔（分钟）</span>
+                    <input name="task_sweep_minutes" type="number" min="1" placeholder="15"></label>
+                </div>
+                <div class="cfg-card">
+                  <label class="fld"><span class="lb">每轮补签卡上限</span>
+                    <input name="makeup_cards_per_round" type="number" min="0" placeholder="0">
+                    <span class="hint">连登补签每轮最多消耗几张卡（0 = 不限，补齐断点）；默认 0</span></label>
+                </div>
+              </div>
+              <div class="hint" style="margin-top:10px">周期扫描全部账号，把「进度已达标但尚未领奖」的成长任务补领掉（不含自动动作的口令任务也能领），并顺带接受未接受的任务。只发 accept / claim 两条<b>幂等</b>请求，不跑任何对话或上报行为，开销可忽略。<br>用途：真实对话点亮的任务不在自动动作白名单里，成长队列与「一键完成」都不会去领它——积分因此卡在半路上不去（#174）。</div>
             </div>
-            <div class="hr"></div>
-            <div class="grid2">
-              <div class="switch"><span class="lb">任务补领清扫</span>
-                <input type="checkbox" name="task_sweep_enabled" checked></div>
-              <label class="fld"><span class="lb">清扫间隔（分钟）</span>
-                <input name="task_sweep_minutes" type="number" min="1" placeholder="15"></label>
+            <div class="sec">
+              <h4>保号策略</h4>
+              <div class="switch"><span class="lb">保号任务覆盖已禁用账号</span>
+                <input type="checkbox" name="include_disabled_in_tasks"></div>
+              <div class="hint">禁用只关选号：打开后已禁用的账号仍会签到 / 活跃上报 / 保活 / 刷新余额（依旧不参与选号）。适合「一次只放开一个账号、用禁用做流量开关」的轮换养号用法，默认关闭。<br>若只想让<b>单个</b>账号临时退出选号但保留保号，直接用账号行的「<b>暂停选号</b>」按钮（账号级，无需打开本开关）。</div>
             </div>
-            <div class="hint">周期扫描全部账号，把「进度已达标但尚未领奖」的成长任务补领掉（不含自动动作的口令任务也能领），并顺带接受未接受的任务。只发 accept / claim 两条<b>幂等</b>请求，不跑任何对话或上报行为，开销可忽略。<br>用途：真实对话点亮的任务不在自动动作白名单里，成长队列与「一键完成」都不会去领它——积分因此卡在半路上不去（#174）。</div>
-            <div class="hr"></div>
-            <div class="switch"><span class="lb">保号任务覆盖已禁用账号</span>
-              <input type="checkbox" name="include_disabled_in_tasks"></div>
-            <div class="hint">禁用只关选号：打开后已禁用的账号仍会签到 / 活跃上报 / 保活 / 刷新余额（依旧不参与选号）。适合「一次只放开一个账号、用禁用做流量开关」的轮换养号用法，默认关闭。<br>若只想让<b>单个</b>账号临时退出选号但保留保号，直接用账号行的「<b>暂停选号</b>」按钮（账号级，无需打开本开关）。</div>
           </div>
         </div>
 
         <div class="box">
           <header><h3>账号池与流量治理</h3></header>
           <div class="pad">
-            <div class="grid3">
-              <label class="fld"><span class="lb">国内版调度策略</span>
-                <select name="strategy_domestic">
-                  <option value="weighted_random">加权随机（默认）</option>
-                  <option value="round_robin">轮询</option>
-                  <option value="sequential_exhaust">顺序耗尽</option>
-                </select></label>
-              <label class="fld"><span class="lb">国际版调度策略</span>
-                <select name="strategy_international">
-                  <option value="weighted_random">加权随机（默认）</option>
-                  <option value="round_robin">轮询</option>
-                  <option value="sequential_exhaust">顺序耗尽</option>
-                </select></label>
+            <div class="sec">
+              <h4>调度策略</h4>
+              <div class="cfg-grid">
+                <label class="fld"><span class="lb">国内版调度策略</span>
+                  <select name="strategy_domestic">
+                    <option value="weighted_random">加权随机（默认）</option>
+                    <option value="round_robin">轮询</option>
+                    <option value="sequential_exhaust">顺序耗尽</option>
+                  </select></label>
+                <label class="fld"><span class="lb">国际版调度策略</span>
+                  <select name="strategy_international">
+                    <option value="weighted_random">加权随机（默认）</option>
+                    <option value="round_robin">轮询</option>
+                    <option value="sequential_exhaust">顺序耗尽</option>
+                  </select></label>
+                <label class="fld"><span class="lb">国内版账号顺序（UID）</span>
+                  <input name="domestic_account_order" placeholder="uid1, uid2, uid3"></label>
+                <label class="fld"><span class="lb">国际版账号顺序（UID）</span>
+                  <input name="international_account_order" placeholder="uid1, uid2, uid3"></label>
+              </div>
+              <div class="hint" style="margin-top:10px">按地区独立热生效；未列出的账号按 UID 排序追加。指针按地区和模型分别保存。会话粘性、模型成本分层优先；有序策略等待冷却恢复，不提前试探。临时重试或在途占满不推进顺序耗尽的主账号。闲置与快过期积分权重仅用于加权随机。</div>
             </div>
-            <div class="grid3">
-              <label class="fld"><span class="lb">国内版账号顺序（UID）</span>
-                <input name="domestic_account_order" placeholder="uid1, uid2, uid3"></label>
-              <label class="fld"><span class="lb">国际版账号顺序（UID）</span>
-                <input name="international_account_order" placeholder="uid1, uid2, uid3"></label>
+            <div class="sec">
+              <h4>并发与熔断</h4>
+              <div class="cfg-grid">
+                <label class="fld"><span class="lb">单账号最大在途</span>
+                  <input name="max_in_flight" type="number" min="0" placeholder="3">
+                  <span class="hint">0 = 不限制</span></label>
+                <label class="fld"><span class="lb">国际版在途上限</span>
+                  <input name="max_in_flight_global" type="number" min="1" placeholder="2">
+                  <span class="hint">global 域风控更紧，默认 2</span></label>
+                <label class="fld"><span class="lb">连续失败熔断阈值</span>
+                  <input name="breaker_threshold" type="number" min="1" placeholder="3"></label>
+                <label class="fld"><span class="lb">软限流冷却基数</span>
+                  <input name="soft_rate" placeholder="600s"></label>
+                <label class="fld"><span class="lb">软冷却退避上限</span>
+                  <input name="soft_rate_max" placeholder="2h"></label>
+                <label class="fld"><span class="lb">熔断基础时长</span>
+                  <input name="breaker_cooldown" placeholder="30m"></label>
+                <label class="fld"><span class="lb">熔断退避上限</span>
+                  <input name="breaker_cooldown_max" placeholder="6h"></label>
+                <label class="fld"><span class="lb">连败降权阈值</span>
+                  <input name="degrade_threshold" type="number" min="1" placeholder="5">
+                  <span class="hint">未知错误连败 N 次临时出池</span></label>
+                <label class="fld"><span class="lb">连败降权时长</span>
+                  <input name="degrade_cooldown" placeholder="10m"></label>
+                <label class="fld"><span class="lb">连败降权上限</span>
+                  <input name="degrade_cooldown_max" placeholder="2h"></label>
+              </div>
             </div>
-            <div class="hint">按地区独立热生效；未列出的账号按 UID 排序追加。指针按地区和模型分别保存。会话粘性、模型成本分层优先；有序策略等待冷却恢复，不提前试探。临时重试或在途占满不推进顺序耗尽的主账号。闲置与快过期积分权重仅用于加权随机。</div>
-            <div class="grid3">
-              <label class="fld"><span class="lb">单账号最大在途</span>
-                <input name="max_in_flight" type="number" min="0" placeholder="3">
-                <span class="hint">0 = 不限制</span></label>
-              <label class="fld"><span class="lb">国际版在途上限</span>
-                <input name="max_in_flight_global" type="number" min="1" placeholder="2">
-                <span class="hint">global 域风控更紧，默认 2</span></label>
-              <label class="fld"><span class="lb">连续失败熔断阈值</span>
-                <input name="breaker_threshold" type="number" min="1" placeholder="3"></label>
+            <div class="sec">
+              <h4>权重与成本</h4>
+              <div class="cfg-grid">
+                <label class="fld"><span class="lb">闲置补偿 / 小时</span>
+                  <input name="idle_weight_per_hour" type="number" step="0.1" placeholder="0.5"></label>
+                <label class="fld"><span class="lb">闲置补偿上限</span>
+                  <input name="idle_weight_max" type="number" step="0.1" placeholder="5"></label>
+                <label class="fld"><span class="lb">成本探索窗口</span>
+                  <input name="cost_explore_interval" placeholder="30m">
+                  <span class="hint">垄断破除：免费层垄断时定期搭车探索未知号；0 关停</span></label>
+                <label class="fld"><span class="lb">积分保底</span>
+                  <input name="credit_floor" type="number" min="0" placeholder="100">
+                  <span class="hint">余额低于此值不再接实测收费模型（保住免费模型可用）；0 关闭</span></label>
+                <label class="fld"><span class="lb">快过期路由窗口</span>
+                  <input name="expiring_soon" placeholder="168h">
+                  <span class="hint">窗口内有快过期批次的账号选号权重 ×3（不排序、与金额无关）；0 关闭</span></label>
+                <label class="fld"><span class="lb">会话粘性 TTL</span>
+                  <input name="ttl" placeholder="30m">
+                  <span class="hint">改动需重启进程</span></label>
+              </div>
+              <div class="switch" style="margin-top:6px"><span class="lb">快过期积分优先</span>
+                <input type="checkbox" name="prefer_expiring"></div>
             </div>
-            <div class="grid3">
-              <label class="fld"><span class="lb">软限流冷却基数</span>
-                <input name="soft_rate" placeholder="600s"></label>
-              <label class="fld"><span class="lb">软冷却退避上限</span>
-                <input name="soft_rate_max" placeholder="2h"></label>
-              <label class="fld"><span class="lb">熔断基础时长</span>
-                <input name="breaker_cooldown" placeholder="30m"></label>
+            <div class="sec">
+              <h4>积分保护与出站节拍</h4>
+              <div class="cfg-grid">
+                <label class="fld"><span class="lb">保留积分阈值</span>
+                  <input name="reserve_credits" type="number" min="0" placeholder="0">
+                  <span class="hint">余额 ≤ 此值的账号整体退出选号（含续聊）；0 = 关闭；免费模型豁免</span></label>
+                <label class="fld"><span class="lb">保留积分软线</span>
+                  <input name="reserve_credits_soft" type="number" min="0" placeholder="0">
+                  <span class="hint">余额 ≤ 此值只停「新会话」，已绑定在该账号上的续聊照常；应 ≥ 硬线</span></label>
+                <label class="fld"><span class="lb">每日积分预算 / 账号</span>
+                  <input name="daily_credit_limit" type="number" min="0" step="0.1" placeholder="0">
+                  <span class="hint">单账号当日实扣积分达到该值后当日不再接单；0 = 不限；跨日自动复位</span></label>
+                <label class="fld"><span class="lb">窗口额度避让 %</span>
+                  <input name="model_quota_skip_percent" type="number" min="0" max="100" placeholder="0">
+                  <span class="hint">上游返回该模型 24h 窗口已用百分比 ≥ 阈值时暂停该号该模型直到窗口重置；0 = 关闭</span></label>
+                <label class="fld"><span class="lb">同账号出站最小间隔</span>
+                  <input name="min_dispatch_interval" placeholder="0 / 300ms">
+                  <span class="hint">同一账号两次出站之间的最小间隔（Go 时长，最大 60s；0 = 关闭）</span></label>
+                <label class="fld"><span class="lb">出站间隔随机抖动上限</span>
+                  <input name="min_dispatch_jitter" placeholder="0 / 100ms">
+                  <span class="hint">在上述间隔上叠加的 0~上限随机抖动，避免固定节拍</span></label>
+                <label class="fld"><span class="lb">出站排队最长等待</span>
+                  <input name="dispatch_max_wait" placeholder="2s">
+                  <span class="hint">遇到节拍需排队时最多等待多久，超时放弃节拍直接出站（防拖死首字节）</span></label>
+                <label class="fld"><span class="lb">11140 风控连坐暂停（秒）</span>
+                  <input name="restriction_hold_seconds" type="number" min="0" placeholder="1800">
+                  <span class="hint">短时内 ≥2 个账号被判「账号受限」时整域暂停派发这么久；0 = 关闭；可在账号页解除</span></label>
+              </div>
             </div>
-            <div class="grid3">
-              <label class="fld"><span class="lb">熔断退避上限</span>
-                <input name="breaker_cooldown_max" placeholder="6h"></label>
-              <label class="fld"><span class="lb">连败降权阈值</span>
-                <input name="degrade_threshold" type="number" min="1" placeholder="5">
-                <span class="hint">未知错误连败 N 次临时出池</span></label>
-              <label class="fld"><span class="lb">连败降权时长</span>
-                <input name="degrade_cooldown" placeholder="10m"></label>
-            </div>
-            <div class="grid3">
-              <label class="fld"><span class="lb">连败降权上限</span>
-                <input name="degrade_cooldown_max" placeholder="2h"></label>
-              <label class="fld"><span class="lb">闲置补偿 / 小时</span>
-                <input name="idle_weight_per_hour" type="number" step="0.1" placeholder="0.5"></label>
-              <label class="fld"><span class="lb">闲置补偿上限</span>
-                <input name="idle_weight_max" type="number" step="0.1" placeholder="5"></label>
-            </div>
-            <div class="grid3">
-              <label class="fld"><span class="lb">成本探索窗口</span>
-                <input name="cost_explore_interval" placeholder="30m">
-                <span class="hint">垄断破除：免费层垄断时定期搭车探索未知号；0 关停</span></label>
-              <label class="fld"><span class="lb">积分保底</span>
-                <input name="credit_floor" type="number" min="0" placeholder="100">
-                <span class="hint">余额低于此值不再接实测收费模型（保住免费模型可用）；0 关闭</span></label>
-              <label class="fld"><span class="lb">快过期路由窗口</span>
-                <input name="expiring_soon" placeholder="168h">
-                <span class="hint">窗口内有快过期批次的账号选号权重 ×3（不排序、与金额无关）；0 关闭</span></label>
-              <label class="fld"><span class="lb">会话粘性 TTL</span>
-                <input name="ttl" placeholder="30m">
-                <span class="hint">改动需重启进程</span></label>
-            </div>
-            <div class="switch"><span class="lb">快过期积分优先</span>
-              <input type="checkbox" name="prefer_expiring"></div>
           </div>
         </div>
 
         <div class="box">
           <header><h3>上游与高级</h3></header>
           <div class="pad">
-            <div class="grid3">
-              <label class="fld"><span class="lb">短请求超时</span>
-                <input name="timeout_seconds" type="number" min="1" placeholder="120">
-                <span class="hint">需重启</span></label>
-              <label class="fld"><span class="lb">聊天首字节超时</span>
-                <input name="header_timeout_seconds" type="number" min="1" placeholder="120">
-                <span class="hint">需重启</span></label>
-              <label class="fld"><span class="lb">流空闲超时</span>
-                <input name="idle_timeout_seconds" type="number" min="1" placeholder="300">
-                <span class="hint">需重启</span></label>
+            <div class="sec">
+              <h4>超时</h4>
+              <div class="cfg-grid">
+                <label class="fld"><span class="lb">短请求超时</span>
+                  <input name="timeout_seconds" type="number" min="1" placeholder="120">
+                  <span class="hint">需重启</span></label>
+                <label class="fld"><span class="lb">聊天首字节超时</span>
+                  <input name="header_timeout_seconds" type="number" min="1" placeholder="120">
+                  <span class="hint">需重启</span></label>
+                <label class="fld"><span class="lb">流空闲超时</span>
+                  <input name="idle_timeout_seconds" type="number" min="1" placeholder="300">
+                  <span class="hint">需重启</span></label>
+              </div>
             </div>
-            <div class="hr"></div>
-            <div class="grid2">
-              <label class="fld"><span class="lb">出站 User-Agent</span>
-                <input name="user_agent" placeholder="留空 = CLI/2.63.2 CodeBuddy/2.63.2">
-                <span class="hint">影响官网积分记录「使用端」显示；需重启</span></label>
+            <div class="sec">
+              <h4>请求指纹与提示词</h4>
+              <div class="cfg-grid">
+                <label class="fld cfg-wide"><span class="lb">出站 User-Agent</span>
+                  <input name="user_agent" placeholder="留空 = 内置工作台指纹">
+                  <span class="hint">影响官网积分记录「使用端」显示；需重启</span></label>
+                <label class="fld"><span class="lb">系统提示词模式</span>
+                  <select name="prompt_mode">
+                    <option value="custom">custom — 网关自有提示词（避免指纹误报）</option>
+                    <option value="append">append — 客户端 system 后插网关提示词（并用）</option>
+                    <option value="passthrough">passthrough — 透传客户端原始 system</option>
+                  </select>
+                  <span class="hint">需重启</span></label>
+                <label class="fld"><span class="lb">提示词文件路径</span>
+                  <input name="prompt_file" placeholder="留空 = 内置默认提示词">
+                  <span class="hint">需重启</span></label>
+              </div>
+              <div class="cfg-grid" style="margin-top:10px">
+                <div class="cfg-card">
+                  <div class="switch"><span class="lb">出站请求指纹脱敏</span>
+                    <input type="checkbox" name="sanitize_blacklist_fingerprints"></div>
+                </div>
+                <div class="cfg-card">
+                  <div class="switch"><span class="lb">会话粘性路由</span>
+                    <input type="checkbox" name="session_sticky_enabled"></div>
+                </div>
+                <div class="cfg-card">
+                  <div class="switch"><span class="lb">预告式收尾救援（流式续写预告句）</span>
+                    <input type="checkbox" name="narration_enabled"></div>
+                </div>
+              </div>
+              <div class="hint" style="margin-top:10px">Upstash Redis 镜像、凭证目录与状态文件路径需手工编辑配置文件（判为重启项）。</div>
             </div>
-            <div class="hr"></div>
-            <div class="grid2">
-              <label class="fld"><span class="lb">系统提示词模式</span>
-                <select name="prompt_mode">
-                  <option value="custom">custom — 网关自有提示词（避免指纹误报）</option>
-                  <option value="append">append — 客户端 system 后插网关提示词（并用）</option>
-                  <option value="passthrough">passthrough — 透传客户端原始 system</option>
-                </select>
-                <span class="hint">需重启</span></label>
-              <label class="fld"><span class="lb">提示词文件路径</span>
-                <input name="prompt_file" placeholder="留空 = 内置默认提示词">
-                <span class="hint">需重启</span></label>
-            </div>
-            <div class="hr"></div>
-            <div class="switch"><span class="lb">出站请求指纹脱敏</span>
-              <input type="checkbox" name="sanitize_blacklist_fingerprints"></div>
-            <div class="switch"><span class="lb">会话粘性路由</span>
-              <input type="checkbox" name="session_sticky_enabled"></div>
-            <div class="hint" style="margin-top:10px">Upstash Redis 镜像、凭证目录与状态文件路径需手工编辑配置文件（判为重启项）。</div>
+          </div>
+        </div>
+
+        <div class="box">
+          <header><h3>模型路由 <span class="hint">models.routes · 按数组顺序首条命中</span></h3></header>
+          <div class="pad">
+            <label class="fld"><span class="lb">路由规则（每行一条 <code>匹配模式 =&gt; 目标</code>）</span>
+              <textarea name="models_routes" rows="5" spellcheck="false"
+                placeholder="fast => cn:deepseek-v4.1-flash&#10;gpt-* => global:gpt-5.2"></textarea>
+              <span class="hint">匹配模式支持 <code>*</code> / <code>?</code> 通配（大小写不敏感，不写域前缀）；目标必须带 <code>cn:</code> 或 <code>global:</code> 前缀。命中后把客户端发的裸模型名改写到目标模型与域，精确匹配的别名同时出现在 /v1/models 列表里（带 routed_to 提示）；未命中按原规则路由。清空保存即删除全部规则，热生效。</span></label>
           </div>
         </div>
 
         <div class="box">
           <header><h3>日志</h3></header>
           <div class="pad">
-            <div class="switch"><span class="lb">记录调用来源（客户端 IP / User-Agent）</span>
-              <input type="checkbox" name="request_client_info"></div>
-            <div class="hint">开启后，「运行日志」页的请求记录会显示每次调用来自哪个 IP、用什么客户端；
-              关闭则归档与面板都不再出现来源信息。改动即时生效，无需重启。</div>
-            <div class="hint" style="margin-top:8px">归档开关、保留天数与容量上限（<code>logging.request_archive_*</code>）需手工编辑配置文件。</div>
+            <div class="cfg-grid">
+              <div class="cfg-card">
+                <div class="switch"><span class="lb">记录调用来源（客户端 IP / User-Agent）</span>
+                  <input type="checkbox" name="request_client_info"></div>
+                <span class="hint">开启后，「运行日志」页的请求记录会显示每次调用来自哪个 IP、用什么客户端；关闭则归档与面板都不再出现来源信息。改动即时生效，无需重启。</span>
+              </div>
+            </div>
+            <div class="hint" style="margin-top:10px">归档开关、保留天数与容量上限（<code>logging.request_archive_*</code>）需手工编辑配置文件。</div>
           </div>
         </div>
 
@@ -1473,6 +1620,18 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <button class="xs" id="btnExport">导出本机账号</button>
           <span class="hint" style="margin:0">反过来用：把本机账号导出成一份 JSON，带到另一台机器 / 手机端</span>
         </div>
+        <div class="hr" style="margin:12px 0"></div>
+        <div class="hint" style="margin-bottom:8px">
+          ZIP 导出 / 导入：把 <code>auths</code> 下的凭证文件原样打包（含备注 / device_token 等全部字段）。
+          导入前自动快照当前凭证，导入后可「整批回滚」。
+        </div>
+        <div class="inline">
+          <button class="xs" id="btnExportZip">导出 ZIP</button>
+          <input type="file" id="zipFile" accept=".zip" style="margin:0">
+          <button class="xs primary" id="btnImportZip">导入 ZIP</button>
+          <button class="xs" id="btnRollbackZip">回滚上次 ZIP 导入</button>
+        </div>
+        <div class="state" id="zipState" hidden></div>
       </div>
     </div>
     <footer>

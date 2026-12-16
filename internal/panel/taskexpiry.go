@@ -57,7 +57,8 @@ func (p *Panel) warnExpiringTasks(a *auth.Auth, tasks []upstream.Task) []upstrea
 		expiryWarned.seen = map[string]bool{}
 	}
 	for _, t := range list {
-		key := date + "|" + a.UID + "|" + t.TaskCode
+		tier := expiryTier(t)
+		key := date + "|" + a.UID + "|" + t.TaskCode + "|" + tier
 		if expiryWarned.seen[key] {
 			continue
 		}
@@ -75,8 +76,40 @@ func (p *Panel) warnExpiringTasks(a *auth.Auth, tasks []upstream.Task) []upstrea
 		if t.Title != "" {
 			name = t.TaskCode + " " + t.Title
 		}
-		log.Printf("tasksweep %s: ⏰ %s %s，进度 %d/%d，未领奖励 +%dc",
-			logfmt.Label(a.UID, a.Nickname), name, when, t.Current, t.Target, t.Credit)
+		log.Printf("tasksweep %s: ⏰[%s] %s %s，进度 %d/%d，未领奖励 +%dc",
+			logfmt.Label(a.UID, a.Nickname), expiryTierLabel(t), name, when, t.Current, t.Target, t.Credit)
 	}
 	return fresh
+}
+
+// expiryTier 把到期紧迫度分成三档，每档每天各提醒一次：
+//   - "7d"：7 天内到期（首次进入预警窗口）
+//   - "3d"：3 天内到期（该动手了）
+//   - "1d"：24 小时内到期或已过期（最后机会）
+//
+// 分档去重的 key 含档位：剩余时间从 7 天缩到 3 天、再缩到 1 天时会各提醒一次，
+// 而不是「第 7 天报过之后就再也不吭声」——那正是任务静默过期的主要原因。
+func expiryTier(t upstream.ExpiringTask) string {
+	if t.Expired || t.Days <= 1 {
+		return "1d"
+	}
+	if t.Days <= 3 {
+		return "3d"
+	}
+	return "7d"
+}
+
+// expiryTierLabel 是给日志看的档位文案。
+func expiryTierLabel(t upstream.ExpiringTask) string {
+	switch expiryTier(t) {
+	case "1d":
+		if t.Expired {
+			return "已过期"
+		}
+		return "最后一天"
+	case "3d":
+		return "3天内"
+	default:
+		return "7天内"
+	}
 }

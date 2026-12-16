@@ -140,25 +140,29 @@ func TestNonChatModelGenerationTags(t *testing.T) {
 	}
 }
 
-// TestDesktopUAForGlobalAccount 桌面端 UA 按 realm 切平台段：global 账号必须是
-// `WorkBuddy AI`（送错平台段会触发上游 403 code=11140 风控）。探测主路用这个 UA，
-// 与 chat 路径同源——global 目录探测因此拿到客户端同款模型集。
+// TestDesktopUAForGlobalAccount 桌面端 UA 按 realm 切品牌段：global 第二段是
+// 小写 slug `workbuddy-ai`（官方 5.12.5 分发包），CN 两段都是驼峰 `WorkBuddy`。
 func TestDesktopUAForGlobalAccount(t *testing.T) {
 	c := New()
 	global := &auth.Auth{UID: "u1", Domain: "www.workbuddy.ai"}
 	global.BackfillRealm()
 	ua := c.defaultWorkBuddyUAFor(global)
-	if want := "WorkBuddy AI"; !contains(ua, want) {
+	if want := "workbuddy-ai"; !contains(ua, want) {
 		t.Errorf("global desktop UA = %q, want it to contain %q", ua, want)
 	}
-	if !contains(ua, "CLI/") {
-		t.Errorf("global desktop UA = %q, want CLI segment", ua)
+	if !contains(ua, "CLI/2.181.0") {
+		t.Errorf("global desktop UA = %q, want CLI/2.181.0", ua)
 	}
-	// CN 账号保持 WorkBuddy（零回归）。
+	if want := "WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0"; ua != want {
+		t.Errorf("global desktop UA = %q want %q", ua, want)
+	}
+	// CN 账号保持驼峰 WorkBuddy（零回归）。
 	cn := &auth.Auth{UID: "u2", Domain: "copilot.tencent.com"}
 	cn.BackfillRealm()
-	if ua := c.defaultWorkBuddyUAFor(cn); contains(ua, "WorkBuddy AI") {
-		t.Errorf("cn desktop UA = %q, must not contain 'WorkBuddy AI'", ua)
+	if ua := c.defaultWorkBuddyUAFor(cn); contains(ua, "workbuddy-ai") {
+		t.Errorf("cn desktop UA = %q, must not contain 'workbuddy-ai'", ua)
+	} else if want := "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"; ua != want {
+		t.Errorf("cn desktop UA = %q want %q", ua, want)
 	}
 }
 

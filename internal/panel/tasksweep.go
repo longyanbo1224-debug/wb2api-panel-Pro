@@ -46,6 +46,8 @@ func (p *Panel) RunTaskSweepOnce() TaskSweepStats {
 	var st TaskSweepStats
 	var mu sync.Mutex
 	var wg sync.WaitGroup
+	// 并发上限 2：配合 upstream 任务列表全局节流闸门，避免多账号瞬时触发 429。
+	sem := make(chan struct{}, 2)
 
 	for _, ps := range p.cfg.Pool.List() {
 		if ps.Disabled {
@@ -58,6 +60,8 @@ func (p *Panel) RunTaskSweepOnce() TaskSweepStats {
 		wg.Add(1)
 		go func(a *auth.Auth, uid string) {
 			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			r := p.sweepAccount(a, uid)
 			mu.Lock()
 			defer mu.Unlock()

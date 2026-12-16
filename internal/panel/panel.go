@@ -22,12 +22,14 @@ import (
 	"time"
 
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/auth"
+	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/balance"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/credithist"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/httpauth"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/livecfg"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/pool"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/reqlog"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/scheduler"
+	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/taskhist"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/upstream"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/usage"
 )
@@ -38,6 +40,7 @@ type Config struct {
 	Upstream  *upstream.Client
 	Scheduler *scheduler.Scheduler // 手动触发签到/保活；nil 时对应接口返回 501
 	AuthDir   string               // OAuth 登录完成后凭证落盘目录
+	DataDir   string               // 数据目录（ZIP 导入回滚快照等落盘位置；空 = AuthDir 的上级目录下 data）
 	APIKey    string               // 空 = 不鉴权（与主服务同语义）；与 Live 同时给出时 Live 优先
 	RedisMode string               // "upstash" / "noop"，仅观测透出
 	Version   string               // 面板版本号（展示用）
@@ -62,8 +65,16 @@ type Config struct {
 
 	// Usage 逐请求用量记录器（nil = 用量接口返回 501）。
 	Usage *usage.Recorder
+	// Balance 余额趋势采样记录器（nil = 余额趋势接口返回 501）。
+	Balance *balance.Recorder
 	// RequestLog 请求指标与归档（nil = 对应接口返回 501）。
 	RequestLog *reqlog.Recorder
+	// TaskHistory 账号每日任务结构化历史（nil = 接口返回 501）。
+	TaskHistory *taskhist.Store
+	// ReleaseRestriction 解除 11140 连坐的全域暂停（nil = 无操作）。
+	ReleaseRestriction func()
+	// RestrictionRemaining 返回该域连坐暂停剩余时长（nil = 不支持查询）。
+	RestrictionRemaining func(realm string) time.Duration
 	// CreditHistory 积分变动账本（nil = 积分历史接口返回 501）。只读展示：
 	// 留痕由余额查询路径（upstream.Client 的余额观察者）写入。
 	CreditHistory *credithist.Ledger
@@ -168,6 +179,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/request_metrics", p.withAuth(p.requestMetrics))
 	p.mux.HandleFunc("GET /panel/api/request_logs", p.withAuth(p.requestLogs))
 	p.mux.HandleFunc("GET /panel/api/credit_history", p.withAuth(p.creditHistory))
+	p.mux.HandleFunc("GET /panel/api/balance_history", p.withAuth(p.balanceHistory))
 	p.mux.HandleFunc("GET /panel/api/models", p.withAuth(p.models))
 	p.mux.HandleFunc("POST /panel/api/login/start", p.withAuth(p.loginStart))
 	p.mux.HandleFunc("GET /panel/api/login/poll", p.withAuth(p.loginPoll))
@@ -176,8 +188,14 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/import/status", p.withAuth(p.importStatus))
 	// 账号交换：导出（含备注）与备注写入。备注落在 auth 文件里，随账号迁移。
 	p.mux.HandleFunc("GET /panel/api/export/cockpit", p.withAuth(p.exportCockpit))
+	p.mux.HandleFunc("GET /panel/api/export/zip", p.withAuth(p.exportZip))
+	p.mux.HandleFunc("POST /panel/api/import/zip", p.withAuth(p.importZip))
+	p.mux.HandleFunc("POST /panel/api/import/rollback", p.withAuth(p.importRollback))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/note", p.withAuth(p.accountNote))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/revive", p.withAuth(p.accountRevive))
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/clear_cooldown", p.withAuth(p.accountClearCooldown))
+	p.mux.HandleFunc("GET /panel/api/task_history", p.withAuth(p.taskHistory))
+	p.mux.HandleFunc("POST /panel/api/restriction/release", p.withAuth(p.restrictionRelease))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/disable", p.withAuth(p.accountDisable))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/pause", p.withAuth(p.accountPause))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/resume", p.withAuth(p.accountResume))
@@ -309,6 +327,9 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		// 更新（默认每 5 分钟）——把这两个数透出，前端才能如实标注「x 分钟前更新」。
 		"balance_refresh_sec":  p.balanceRefreshSec(),
 		"balance_refreshed_at": p.balanceRefreshedAt(),
+		// 11140 连坐全域暂停：剩余秒数（0 = 正常派发）。前端据此显示横幅与「解除暂停」。
+		"restriction_cn_sec":     p.restrictionRemainingSec("cn"),
+		"restriction_global_sec": p.restrictionRemainingSec("global"),
 	})
 }
 
@@ -326,6 +347,17 @@ func (p *Panel) todayCreditGain() map[string]int64 {
 		}
 	}
 	return out
+}
+
+// restrictionRemainingSec 某域 11140 连坐暂停剩余秒数（无回调 = 0）。
+func (p *Panel) restrictionRemainingSec(realm string) int {
+	if p.cfg.RestrictionRemaining == nil {
+		return 0
+	}
+	if d := p.cfg.RestrictionRemaining(realm); d > 0 {
+		return int(d / time.Second)
+	}
+	return 0
 }
 
 // balanceRefreshSec 余额后台刷新间隔（秒）；无调度器/未开启时为 0。
@@ -546,6 +578,43 @@ func creditDaily(entries []credithist.Entry, uid string) []creditDay {
 // limit 默认 200、上限 1000（与 requestLogs 同口径）；可带 uid 精确过滤。
 // 账号昵称在读取时用池快照填充——账本只存 uid，上游改名后旧流水也跟着更新，
 // 且留痕路径不必碰 auth 的昵称锁。
+// balanceHistory 返回余额采样序列（定时驱动，30 分钟一个点），供「余额趋势」视图
+// 画折线。与 creditHistory 的账本流水不同：这里记录的是某时刻的存量水位。
+func (p *Panel) balanceHistory(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.Balance == nil {
+		writeErr(w, http.StatusNotImplemented, "balance recorder not available")
+		return
+	}
+	days := 30
+	if v := r.URL.Query().Get("days"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			days = n
+		}
+	}
+	if days > 30 {
+		days = 30
+	}
+	// 昵称与域仅用于展示，取自池快照（不含任何凭证）；必须在 Snapshot 前注入，
+	// 因为返回结构里 series 已按 uid 分组、展示元数据是临时挂上去的。
+	if p.cfg.Pool != nil {
+		for _, st := range p.cfg.Pool.List() {
+			if st.Nickname != "" {
+				p.cfg.Balance.SetName(st.UID, st.Nickname)
+			}
+			if st.Realm != "" {
+				p.cfg.Balance.SetRealm(st.UID, st.Realm)
+			}
+		}
+	}
+	series, now := p.cfg.Balance.Snapshot(time.Now().AddDate(0, 0, -days))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"now":    now.Format(time.RFC3339),
+		"days":   days,
+		"series": series,
+	})
+}
+
 func (p *Panel) creditHistory(w http.ResponseWriter, r *http.Request) {
 	if p.cfg.CreditHistory == nil {
 		writeErr(w, http.StatusNotImplemented, "credit history not available")
@@ -641,8 +710,26 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				fetchErrs = append(fetchErrs, "cn: "+err.Error())
 			} else {
+				seen := make(map[string]bool, len(infos))
 				for _, mi := range infos {
-					out = append(out, panelModelEntry("cn", mi, mi.Efforts, mi.DefaultEffort, p.cfg.Upstream.HTTP))
+					seen[mi.ID] = true
+					e := panelModelEntry("cn", mi, mi.Efforts, mi.DefaultEffort, p.cfg.Upstream.HTTP)
+					if mi.PaidVariantOf != "" {
+						e["paid_variant_of"] = "cn:" + mi.PaidVariantOf
+					}
+					out = append(out, e)
+				}
+				// 付费变体（ModelRateLimitCap.paidId）：客户端菜单把它并进免费行，面板
+				// 单列展示（带 paid_variant_of 标记）；同 id 已在目录里时不重复追加。
+				for _, mi := range p.cfg.Upstream.PaidVariantModels("cn") {
+					if seen[mi.ID] {
+						continue
+					}
+					e := panelModelEntry("cn", mi, mi.Efforts, mi.DefaultEffort, p.cfg.Upstream.HTTP)
+					if mi.PaidVariantOf != "" {
+						e["paid_variant_of"] = "cn:" + mi.PaidVariantOf
+					}
+					out = append(out, e)
 				}
 			}
 		}
@@ -658,8 +745,24 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 					fetchErrs = append(fetchErrs, "global: 上游未返回可用模型")
 				} else {
 					efforts, defaults := p.cfg.Upstream.GlobalEffortSnapshot()
+					seen := make(map[string]bool, len(infos))
 					for _, mi := range infos {
-						out = append(out, panelModelEntry("global", mi, efforts[mi.ID], defaults[mi.ID], p.cfg.Upstream.HTTP))
+						seen[mi.ID] = true
+						e := panelModelEntry("global", mi, efforts[mi.ID], defaults[mi.ID], p.cfg.Upstream.HTTP)
+						if mi.PaidVariantOf != "" {
+							e["paid_variant_of"] = "global:" + mi.PaidVariantOf
+						}
+						out = append(out, e)
+					}
+					for _, mi := range p.cfg.Upstream.PaidVariantModels("global") {
+						if seen[mi.ID] {
+							continue
+						}
+						e := panelModelEntry("global", mi, efforts[mi.ID], defaults[mi.ID], p.cfg.Upstream.HTTP)
+						if mi.PaidVariantOf != "" {
+							e["paid_variant_of"] = "global:" + mi.PaidVariantOf
+						}
+						out = append(out, e)
 					}
 				}
 			}
@@ -780,6 +883,36 @@ func (p *Panel) accountRevive(w http.ResponseWriter, r *http.Request) {
 	}
 	p.cfg.Pool.Revive(uid)
 	log.Printf("panel: revive uid=%s（人工清除禁用/冷却/熔断）", uid)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// accountClearCooldown 人工按模型清冷却：body {"model":"..."}；model 为空 = 清该账号
+// 全部模型级冷却（含 6004 / 11102 / 11158 / 窗口额度条目）。只清模型级条目，
+// 账号级冷却需用 revive。
+func (p *Panel) accountClearCooldown(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	if _, ok := p.cfg.Pool.Status(uid); !ok {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	var body struct {
+		Model string `json:"model"`
+	}
+	if r.Body != nil {
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
+		_ = dec.Decode(&body)
+	}
+	cleared := p.cfg.Pool.ClearModelCooldown(uid, body.Model)
+	log.Printf("panel: clear_cooldown uid=%s model=%q cleared=%d", uid, body.Model, cleared)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cleared": cleared})
+}
+
+// restrictionRelease 手动解除 11140 连坐的全域暂停（面板「解除暂停」按钮）。
+func (p *Panel) restrictionRelease(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.ReleaseRestriction != nil {
+		p.cfg.ReleaseRestriction()
+	}
+	log.Printf("panel: restriction release（人工解除域暂停）")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

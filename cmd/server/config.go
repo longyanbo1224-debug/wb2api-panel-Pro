@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/livecfg"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/pool"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/prompt"
 )
@@ -117,6 +118,10 @@ type Config struct {
 		// 只做 accept/claim 两条幂等请求，不跑任何行为链路；分钟级开销可忽略。
 		TaskSweepEnabled bool `json:"task_sweep_enabled"` // 缺省 true；false = 关闭
 		TaskSweepMinutes int  `json:"task_sweep_minutes"` // 缺省 15；<=0 回落 15
+
+		// MakeupCardsPerRound 每轮连登补签最多消耗几张补签卡（0 = 不限，可把断点补齐）。
+		// 负值启动报错；默认 0，对老配置零影响。
+		MakeupCardsPerRound int `json:"makeup_cards_per_round"`
 	} `json:"schedule"`
 
 	Global struct {
@@ -167,11 +172,22 @@ type Config struct {
 		DeviceTokenFile string `json:"device_token_file"`
 		// PassthroughIP 是否透传客户端 IP 给上游（默认 false，反代安全边界）。
 		PassthroughIP bool `json:"passthrough_ip"`
+		// RestrictionHoldSeconds 11140 风控连坐的按域暂停派发时长（秒），缺省 1800；
+		// 0 = 只保留「命中即停手」（不做全域暂停）。
+		RestrictionHoldSeconds int `json:"restriction_hold_seconds"`
+		// BusyWaitSeconds 6020 渠道排队（data.retry_after）时网关内等一轮再试的上限
+		// （秒），缺省 60；0 = 不等、直接透传。6021（queue.full，无 retry_after）
+		// 不等待。
+		BusyWaitSeconds int `json:"busy_wait_seconds"`
 	} `json:"upstream"`
 
 	Features struct {
 		// SanitizeBlacklistFingerprints 出站请求体黑名单指纹脱敏（默认 true；false 完全还原）。
 		SanitizeBlacklistFingerprints bool `json:"sanitize_blacklist_fingerprints"`
+		// NarrationEnabled 预告式收尾救援（默认 true）：带工具上下文的流式回答在
+		// finish_reason=stop、正文停在预告句（冒号/省略号/未闭合代码块/承诺句）时，
+		// 网关自动续写一次（最多 2 次）把剩余内容接在同一条 SSE 流里。
+		NarrationEnabled bool `json:"narration_enabled"`
 	} `json:"features"`
 
 	Models struct {
@@ -179,6 +195,9 @@ type Config struct {
 		// 生效点：GET /v1/models 列表过滤 + POST /v1/chat/completions 点名拒绝。
 		// 面板保存后经 livecfg 热生效，无需重启。
 		Hidden []string `json:"hidden"`
+		// Routes 模型路由表（models.routes）：按顺序首条命中的规则把客户端裸模型名改写到
+		// 目标域/模型；客户端显式 cn:/global: 前缀永远不被改写。空 = 不路由。
+		Routes []livecfg.ModelRoute `json:"routes"`
 	} `json:"models"`
 
 	Prompt struct {
@@ -240,6 +259,25 @@ type Config struct {
 		// 另一域再选一次；显式 cn:/global: 前缀不受影响，行为与引入前完全一致。
 		// 语义取舍：跨域会消耗另一个域的额度，属策略选择，故默认关闭、显式开启。
 		CrossDomainFallback bool `json:"cross_domain_fallback"`
+		// MinDispatchInterval 同一账号两次出站的最小间隔（Go 时长，如 "300ms"）；
+		// 缺省 "0" = 关闭。只做整形不做限额。
+		MinDispatchInterval string `json:"min_dispatch_interval"`
+		// MinDispatchJitter 在上面的间隔上叠加的随机抖动上限（Go 时长，"0" = 无抖动）。
+		MinDispatchJitter string `json:"min_dispatch_jitter"`
+		// DispatchMaxWait 单次出站最多排队多久（Go 时长，缺省 "2s"）；超过即放弃节拍直接出站。
+		DispatchMaxWait string `json:"dispatch_max_wait"`
+		// ReserveCredits 保留积分阈值：余额已知且 <= 该值的账号停止接单（仍在池中、
+		// 照常签到/保活），把最后额度留给免费档模型与次日签到回血。0 = 关闭（默认）。
+		ReserveCredits int64 `json:"reserve_credits"`
+		// ReserveCreditsSoft 保留积分软线：余额 <= 该值只停「新会话」，已绑定在该号上
+		// 的会话继续烧到 reserve_credits（硬线）才换号。0 = 关闭（默认）。
+		ReserveCreditsSoft int64 `json:"reserve_credits_soft"`
+		// DailyCreditLimit 每账号每日积分预算：单账号当日累计实扣 usage.credit 达到该值
+		// 就停到次日 0 点。0 = 不限（默认）。
+		DailyCreditLimit float64 `json:"daily_credit_limit"`
+		// ModelQuotaSkipPercent 上游 usage.quota 的「该模型 24h 窗口已用百分比」阈值：
+		// 达到即主动停车该 (账号, 模型) 到窗口重置（不必先撞 6004）。0 = 关闭（默认）。
+		ModelQuotaSkipPercent int `json:"model_quota_skip_percent"`
 	} `json:"pool"`
 
 	SessionSticky struct {
@@ -264,6 +302,14 @@ type Config struct {
 	CostExploreIntervalDur time.Duration `json:"-"`
 	// ServerReadTimeoutDur 解析后的入站请求读取上限（issue #100）；0 = 不限制。
 	ServerReadTimeoutDur time.Duration `json:"-"`
+	// MinDispatchIntervalDur / MinDispatchJitterDur / DispatchMaxWaitDur 出站节拍解析值。
+	MinDispatchIntervalDur time.Duration `json:"-"`
+	MinDispatchJitterDur   time.Duration `json:"-"`
+	DispatchMaxWaitDur     time.Duration `json:"-"`
+	// RestrictionHoldDur 11140 连坐暂停解析值（秒 → 时长）。
+	RestrictionHoldDur time.Duration `json:"-"`
+	// BusyWaitDur 6020 渠道排队内等待上限解析值（秒 → 时长）。
+	BusyWaitDur time.Duration `json:"-"`
 }
 
 // Default 默认配置。
@@ -310,6 +356,7 @@ func Default() *Config {
 	// ChatBase/BillingBase 缺省空（回落内置默认）。
 	c.Global.Enabled = true
 	c.Features.SanitizeBlacklistFingerprints = true
+	c.Features.NarrationEnabled = true
 	c.Prompt.Mode = "passthrough" // 缺省 passthrough：透传客户端原始 system（对齐上游；custom 由用户显式选择）
 	c.Pool.Strategy = pool.RegionStrategies{Domestic: pool.WeightedRandom, International: pool.WeightedRandom}
 	c.Pool.MaxInFlight = 3
@@ -329,6 +376,12 @@ func Default() *Config {
 	c.Pool.ExpiringSoon = "168h" // 快过期窗口默认 7 天：官方活动奖励积分多在两周内过期
 	// costTier 探索默认 30m（issue #136：垄断破除 + 搭车改道零新增请求）；"0" 关停。
 	c.Pool.CostExploreInterval = "30m"
+	// 出站节拍与第二阶段的保号/额度开关缺省全部关闭（零回归）。
+	c.Pool.MinDispatchInterval = "0"
+	c.Pool.MinDispatchJitter = "0"
+	c.Pool.DispatchMaxWait = "2s"
+	c.Upstream.RestrictionHoldSeconds = 1800
+	c.Upstream.BusyWaitSeconds = 60
 	c.SessionSticky.Enabled = true
 	c.SessionSticky.TTL = "30m"
 	c.SessionSticky.GCInterval = "5m"
@@ -498,6 +551,9 @@ func (c *Config) normalize() error {
 	if c.Pool.Strategy, err = c.Pool.Strategy.Normalize(); err != nil {
 		return fmt.Errorf("pool.strategy: %w", err)
 	}
+	if err = c.normalizeModelRoutes(); err != nil {
+		return err
+	}
 	if c.Panel.PackageDetailLimit <= 0 {
 		c.Panel.PackageDetailLimit = 5
 	}
@@ -572,6 +628,73 @@ func (c *Config) normalize() error {
 	if c.Pool.CreditFloor < 0 {
 		c.Pool.CreditFloor = 0
 	}
+	// 账号级出站节拍：空值回落 "0"（关闭）；不能解析 fail fast；上限 60s
+	// （节拍是整形不是停摆）；超过 dispatch_max_wait 放弃节拍直接出站。
+	if c.Pool.MinDispatchInterval == "" {
+		c.Pool.MinDispatchInterval = "0"
+	}
+	if c.MinDispatchIntervalDur, err = time.ParseDuration(c.Pool.MinDispatchInterval); err != nil {
+		return fmt.Errorf("pool.min_dispatch_interval: %w", err)
+	}
+	if c.MinDispatchIntervalDur < 0 {
+		c.MinDispatchIntervalDur = 0
+		c.Pool.MinDispatchInterval = "0"
+	}
+	if c.MinDispatchIntervalDur > 60*time.Second {
+		return fmt.Errorf("pool.min_dispatch_interval: %q 超过 60s（节拍不是停摆）", c.Pool.MinDispatchInterval)
+	}
+	if c.Pool.MinDispatchJitter == "" {
+		c.Pool.MinDispatchJitter = "0"
+	}
+	if c.MinDispatchJitterDur, err = time.ParseDuration(c.Pool.MinDispatchJitter); err != nil {
+		return fmt.Errorf("pool.min_dispatch_jitter: %w", err)
+	}
+	if c.MinDispatchJitterDur < 0 {
+		c.MinDispatchJitterDur = 0
+		c.Pool.MinDispatchJitter = "0"
+	}
+	if c.MinDispatchJitterDur > 60*time.Second {
+		return fmt.Errorf("pool.min_dispatch_jitter: %q 超过 60s", c.Pool.MinDispatchJitter)
+	}
+	if c.Pool.DispatchMaxWait == "" {
+		c.Pool.DispatchMaxWait = "2s"
+	}
+	if c.DispatchMaxWaitDur, err = time.ParseDuration(c.Pool.DispatchMaxWait); err != nil {
+		return fmt.Errorf("pool.dispatch_max_wait: %w", err)
+	}
+	if c.DispatchMaxWaitDur < 0 {
+		c.DispatchMaxWaitDur = 0
+		c.Pool.DispatchMaxWait = "0"
+	}
+	if c.DispatchMaxWaitDur > 60*time.Second {
+		return fmt.Errorf("pool.dispatch_max_wait: %q 超过 60s", c.Pool.DispatchMaxWait)
+	}
+	// 保留积分 / 每日积分预算 / 模型窗口额度避让：负值钳 0（= 关闭）。
+	if c.Pool.ReserveCredits < 0 {
+		c.Pool.ReserveCredits = 0
+	}
+	if c.Pool.ReserveCreditsSoft < 0 {
+		c.Pool.ReserveCreditsSoft = 0
+	}
+	if c.Pool.DailyCreditLimit < 0 {
+		c.Pool.DailyCreditLimit = 0
+	}
+	if c.Pool.ModelQuotaSkipPercent < 0 {
+		c.Pool.ModelQuotaSkipPercent = 0
+	}
+	if c.Pool.ModelQuotaSkipPercent > 100 {
+		c.Pool.ModelQuotaSkipPercent = 100
+	}
+	// 11140 连坐暂停时长（秒 → 时长）：负值 fail fast；0 = 只保留命中即停手。
+	if c.Upstream.RestrictionHoldSeconds < 0 {
+		return fmt.Errorf("upstream.restriction_hold_seconds: 负值 %d 无意义（0 = 关闭）", c.Upstream.RestrictionHoldSeconds)
+	}
+	c.RestrictionHoldDur = time.Duration(c.Upstream.RestrictionHoldSeconds) * time.Second
+	// 6020 渠道排队内等待上限（秒 → 时长）：负值 fail fast；0 = 不等直接透传。
+	if c.Upstream.BusyWaitSeconds < 0 {
+		return fmt.Errorf("upstream.busy_wait_seconds: 负值 %d 无意义（0 = 关闭）", c.Upstream.BusyWaitSeconds)
+	}
+	c.BusyWaitDur = time.Duration(c.Upstream.BusyWaitSeconds) * time.Second
 	if c.Pool.BreakerThreshold <= 0 {
 		c.Pool.BreakerThreshold = 3
 	}
@@ -643,10 +766,45 @@ func (c *Config) normalize() error {
 		}
 		c.TaskSweepInterval = time.Duration(c.Schedule.TaskSweepMinutes) * time.Minute
 	}
+	if c.Schedule.MakeupCardsPerRound < 0 {
+		return fmt.Errorf("schedule.makeup_cards_per_round 需为非负整数（当前 %d）", c.Schedule.MakeupCardsPerRound)
+	}
 	if err := c.validateScheduleHours(); err != nil {
 		return err
 	}
 	return c.normalizePrompt()
+}
+
+// normalizeModelRoutes 去掉两端空白并校验 models.routes。写错的值静默跳过等于
+// 「配了不生效」，所以保存时就点名第几项：
+//   - match / target 不能为空；
+//   - target 不能带通配（通配目标等于把请求发到不存在的名字上，上游只会回 4xx）；
+//   - match 不能带 cn:/global: 前缀（match 永远对裸名匹配，带前缀永远命中不了；
+//     要锁渠道请写在 target 上）；
+//   - target 一旦带前缀，只认 cn:/global:，且前缀后必须有模型名。
+func (c *Config) normalizeModelRoutes() error {
+	for i := range c.Models.Routes {
+		rt := &c.Models.Routes[i]
+		rt.Match, rt.Target = strings.TrimSpace(rt.Match), strings.TrimSpace(rt.Target)
+		if rt.Match == "" || rt.Target == "" {
+			return fmt.Errorf("models.routes[%d]: match 和 target 都不能为空", i)
+		}
+		if strings.ContainsAny(rt.Target, "*?") {
+			return fmt.Errorf("models.routes[%d]: target %q 不能带通配", i, rt.Target)
+		}
+		if prefix, _, cut := strings.Cut(rt.Match, ":"); cut && (prefix == "cn" || prefix == "global") {
+			return fmt.Errorf("models.routes[%d]: match %q 不能带域前缀，锁渠道请写在 target 上", i, rt.Match)
+		}
+		if prefix, bare, cut := strings.Cut(rt.Target, ":"); cut {
+			if prefix != "cn" && prefix != "global" {
+				return fmt.Errorf("models.routes[%d]: target %q 的前缀只能是 cn: 或 global:", i, rt.Target)
+			}
+			if strings.TrimSpace(bare) == "" {
+				return fmt.Errorf("models.routes[%d]: target %q 缺少模型名", i, rt.Target)
+			}
+		}
+	}
+	return nil
 }
 
 // normalizePrompt 校验 prompt.mode 并按 file 加载提示词文本（custom/append 模式）。

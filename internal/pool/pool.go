@@ -49,6 +49,20 @@ type Pool struct {
 	// 收费与否的判据见 floorBlockedForModel：本地实测台账优先，缺失时用上游目录
 	// 倍率（modelRateOf 注入）兜底，避免「无观测的高价新模型」绕过保底。
 	creditFloor int64
+	// reserveCredits / reserveCreditsSoft 保留积分硬线 / 软线（SetReserveCredits* 注入；
+	// 0 = 关闭）。见 reserve.go：硬线停单，软线只拦新会话。
+	reserveCredits     int64
+	reserveCreditsSoft int64
+	// dailyCreditLimit 每账号每日积分预算（SetDailyCreditLimit 注入；0 = 关闭）。
+	dailyCreditLimit float64
+	// modelQuotaSkipPercent 上游 usage.quota 的「该模型 24h 窗口已用百分比」阈值
+	// （SetModelQuotaSkipPercent 注入；0 = 关闭）。见 cooldown.go 的 NoteModelQuota。
+	modelQuotaSkipPercent int
+	// dispatch 账号级出站节拍（SetDispatchGate 注入；gap/jitter 均 0 = 关闭）。
+	dispatch dispatchGate
+	// dispatchMu 只保护 entry.dispatchAt（出站节拍时间戳）。独立一把锁而不是复用
+	// p.mu：出站热路径频繁调用，且持 p.mu 再发 HTTP 会形成锁序死锁。
+	dispatchMu sync.Mutex
 	// modelRateOf 按 (realm, 模型) 查上游目录积分倍率（"0.79" / "" = 未知）。
 	// 由 main 用 upstream.Client.ModelRate 注入——pool 不依赖 upstream 包（避免
 	// 循环依赖与分层破坏），nil 时倍率兜底不生效（退化为仅本地台账判定）。

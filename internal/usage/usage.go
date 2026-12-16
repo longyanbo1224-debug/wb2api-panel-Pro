@@ -44,7 +44,8 @@ const (
 // fileVersion 是 usage.json 的当前格式版本。版本 2 增加积分观测字段，版本 3
 // 增加模型生效倍率分区，版本 4 增加前缀缓存命中/未命中累计；
 // 旧版本缺失字段按零值加载，旧数据不会丢弃。
-const fileVersion = 4
+// 版本 5 增加会话成本归集（conversations）。
+const fileVersion = 5
 
 // bucket 一个 (时间片, realm, uid, model, rate) 的累计量。
 // JSON 字段名刻意取短，因为桶数量会随时间增长。
@@ -72,16 +73,18 @@ type bucket struct {
 
 // file 落盘结构。
 type file struct {
-	Version int      `json:"version"`
-	Saved   string   `json:"saved"`
-	Buckets []bucket `json:"buckets"`
+	Version       int          `json:"version"`
+	Saved         string       `json:"saved"`
+	Buckets       []bucket     `json:"buckets"`
+	Conversations []convBucket `json:"conversations,omitempty"`
 }
 
 // Recorder 并发安全的用量记录器。
 type Recorder struct {
 	mu      sync.Mutex
 	path    string
-	buckets map[string]*bucket // key: scope|realm|uid|model|rate
+	buckets map[string]*bucket     // key: scope|realm|uid|model|rate
+	convs   map[string]*convBucket // key: scope|conv|realm|uid|model
 	dirty   bool
 	started time.Time
 
@@ -95,6 +98,7 @@ func New(path string) *Recorder {
 	r := &Recorder{
 		path:    path,
 		buckets: make(map[string]*bucket),
+		convs:   make(map[string]*convBucket),
 		started: time.Now(),
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
@@ -156,6 +160,9 @@ type Delta struct {
 	HasLatency       bool
 	TokensPerSecond  float64
 	HasTPS           bool
+	// ConvID 会话 id（上游透传的 conversationID 或网关会话键）；空串表示不参与
+	// 会话成本归集。
+	ConvID string
 }
 
 // Add 记录一次请求尝试。
@@ -222,6 +229,9 @@ func (r *Recorder) Add(now time.Time, realm, uid, model string, d Delta, ok bool
 		b.TPS += d.TokensPerSecond
 		b.TPSN++
 	}
+	if d.ConvID = clipConvID(d.ConvID); d.ConvID != "" {
+		r.addConversationLocked(scope, realm, uid, model, d.ConvID, d, ok)
+	}
 	r.dirty = true
 }
 
@@ -282,6 +292,10 @@ func (r *Recorder) Rollup(now time.Time) {
 		r.dirty = true
 		log.Printf("[usage] 折叠 %d 个小时桶为日桶（保留 %v 细粒度）", len(moves), hourlyKeep)
 	}
+	if n := r.rollupConversationsLocked(cutoff); n > 0 {
+		r.dirty = true
+		log.Printf("[usage] 折叠 %d 个会话小时桶为日桶", n)
+	}
 }
 
 // ---------------------------------------------------------------- 持久化 ----
@@ -302,7 +316,11 @@ func (r *Recorder) load() error {
 		b := f.Buckets[i]
 		r.buckets[b.Scope+"|"+b.Realm+"|"+b.UID+"|"+b.Model+"|"+b.Rate] = &b
 	}
-	log.Printf("[usage] 已恢复 %d 个用量桶（%s）", len(r.buckets), r.path)
+	for i := range f.Conversations {
+		c := f.Conversations[i]
+		r.convs[convKey(c.Scope, c.Conv, c.Realm, c.UID, c.Model)] = &c
+	}
+	log.Printf("[usage] 已恢复 %d 个用量桶、%d 个会话桶（%s）", len(r.buckets), len(r.convs), r.path)
 	return nil
 }
 
@@ -318,6 +336,12 @@ func (r *Recorder) flush(force bool) {
 	snap := file{Version: fileVersion, Saved: time.Now().Format(time.RFC3339), Buckets: make([]bucket, 0, len(r.buckets))}
 	for _, b := range r.buckets {
 		snap.Buckets = append(snap.Buckets, *b)
+	}
+	if len(r.convs) > 0 {
+		snap.Conversations = make([]convBucket, 0, len(r.convs))
+		for _, c := range r.convs {
+			snap.Conversations = append(snap.Conversations, *c)
+		}
 	}
 	r.dirty = false
 	r.mu.Unlock()
@@ -473,6 +497,7 @@ type Snapshot struct {
 	Series          []Point     `json:"series"`
 	CreditByAccount []CreditAgg `json:"credit_by_account"`
 	CreditByModel   []CreditAgg `json:"credit_by_model"`
+	ByConversation  []ConvAgg   `json:"by_conversation,omitempty"`
 	Buckets         int         `json:"buckets"`
 	FileBytes       int64       `json:"file_bytes"`
 	Since           string      `json:"since,omitempty"`
@@ -668,6 +693,7 @@ func (r *Recorder) SnapshotWindow(w Window, nicks map[string]string, currentRate
 	}
 
 	snap := Snapshot{
+		ByConversation: aggregateConversations(r.convSnapshot(), from, to, windowed, nicks),
 		Totals: total.finish(),
 		ByRealm: keyed(realmAgg, func(k string) (string, string) {
 			return k, ""
