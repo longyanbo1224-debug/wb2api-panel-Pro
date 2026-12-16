@@ -26,39 +26,72 @@
 
 ## 本仓库更新记录（v1.13.0-panel → v1.16.2）
 
+> 版本号自 `v1.16.2` 起不再带 `-panel` 后缀：`cmd/server/main.go` 的 `appVersion`、git tag（`v1.16.2`）与 APK 的 `versionName` 三者同号。
+> 每条记录按「改动类型 → 影响面」分组；新配置项在[字段速查](#字段速查)里都有对应行，**默认值一律兼容旧配置**。
+
 ### `v1.16.2`（2026-12-16 · 修复 / 升级）
 
-1. **积分任务一键执行 429 限流修复**：`runAutoAll` 改为每轮只拉一次默认口径 + 一次小程序口径任务列表并合并快照，只执行账号当前实际存在的任务，不再按 30 个注册动作逐个查列表（此前十几记连发触发上游 IP 级 429，表现为「跳过 11 / 失败 19」）。
-2. **任务列表读取节流与退避**：`ListTasks`/`ListTasksMP` 增加全局最小请求间隔（600ms）与 429 `soft_rate` 退避重试（2s/5s/10s，仅只读列表重试）；维护类批量任务（签到/保活/余额刷新）串行并加账号间隔，扫描/清扫并发有界。
-3. **新增自动任务 `Buddy_APP_Click`**（发现应用），复用 Buddy 应用五连事件上报；后端动作表与前端 `AUTO_TASKS` 同步登记。
-4. **对齐 WorkBuddy 5.13.1 客户端指纹**：CN 版本段升至 5.13.1、内置 CLI 升至 2.185.0；Global 版本段升至 5.12.5（CLI 保持 2.181.0）；UA 按 realm 分叉（CN 双段 `WorkBuddy`，Global 第二段 `workbuddy-ai`）；`/v3/config` 改为 RPC 层三段式 UA 并按 CN 补 `X-Requested-With: XMLHttpRequest`；CN 签到 UA 改为 Electron 全串。
-5. **桌面端上报指纹按 realm 更新**：CN 5.13.1（commit 61cd03a9… / releaseDate 1796898248490）、Global 5.12.5（commit fa32a818… / releaseDate 1797266420316）；`X-Domain` 改为裸主机名，CN 带 `qimei36`；补齐 osVersion/cpuModel/cpuCores/memorySize 等字段。
-6. **积分余额聚合只统计积分包**：`CreditPackages` 与 `UserResourceSnapshot` 读取 `CapacityUnit`，过滤掉 `point` 资源点包，避免总额/到期桶虚高。
-7. **SSE `finish_reason=abort/aborted` 记为流失败**：不再算成功或绑定粘性，请求日志新增 `finish_reason` 字段。
-8. **11140 风控连坐保护**：HTTP 错误与 SSE 错误帧同时命中 `code=11140` 与账号受限文案时立即停手（不再换号把下一个号也送进风控）；同域 15 分钟内 ≥2 个不同账号被限 → 该域暂停派发 `upstream.restriction_hold_seconds`（默认 1800s，面板可手动解除），期间新请求返回 503 + `Retry-After`。
-9. **每账号出站最小间隔（带抖动）**：`pool.min_dispatch_interval` / `pool.min_dispatch_jitter`（默认关闭）给同一账号的出站请求排队留节拍，`pool.dispatch_max_wait`（默认 2s）超时则放弃节拍直接出站。
-10. **每日积分预算**：`pool.daily_credit_limit`（默认 0 = 关闭）限制单账号单日可消耗积分，超预算跳过选号。
-11. **保留积分阈值与软线**：`pool.reserve_credits`（硬线）/ `pool.reserve_credits_soft`（软线，仅新会话生效、已有会话继续用到硬线），余额不足时跳过选号；免费模型豁免。
-12. **模型窗口额度避让**：解析流式 `usage.quota`（`percent`/`reset_at`），达到 `pool.model_quota_skip_percent`（默认 0 = 关闭）后该账号该模型避让到 `reset_at`。
-13. **延迟感知选号**：按账号流式 TTFB 的 EWMA 降低慢号权重（临期账号豁免）；成功流记样本。
-14. **余额趋势采样**：新增 `internal/balance`（默认 30 分钟一个采样点、保留 30 天细粒度 + 365 天日粒度，落盘 `balance_history.json`），面板新增 `GET /panel/api/balance_history?days=30`。
-15. **主题三态**：面板主题按钮改为「跟随系统 → 浅色 → 深色」循环。
-16. **任务历史**：新增 `internal/taskhist`（一行一次真实尝试，按日 JSONL，`data/task_history/`），签到 / 活跃上报写入结构化记录；面板新增 `GET /panel/api/task_history?uid=&task=&limit=`（默认 200，上限 1000）。
-17. **每轮补签卡上限**：新增 `schedule.makeup_cards_per_round`（默认 0 = 不限），连登补签一轮最多消耗 N 张补签卡；面板配置页可改并热生效。
-18. **手动按模型清冷却**：新增 `POST /panel/api/accounts/{uid}/clear_cooldown`（body `{"model":"..."}`，空 = 清该账号全部模型级冷却），对应 pool 新方法 `ClearModelCooldown`。
-19. **11140 连坐手动解除**：新增 `POST /panel/api/restriction/release`，`/panel/api/overview` 透出 `restriction_cn_sec` / `restriction_global_sec`。
-20. **模型路由表 `models.routes`**：按数组顺序首条命中把客户端裸模型名改写到目标模型与域（匹配支持 `*` / `?` 通配，目标须带 `cn:` / `global:` 前缀），命中后阻止跨域回退；`/v1/models` 追加显式匹配的别名条目（带 `routed_to`）；面板配置页新增「模型路由」多行编辑（每行 `匹配模式 => 目标`），热生效。
-21. **付费变体单列**：解析上游 `ModelRateLimitCap.lines` 的 `paidId/freeId`，`/v1/models` 列出付费变体并带 `paid_variant_of` 字段，面板模型列表以「付费变体」标签展示。
-22. **按会话归集用量成本**：`internal/usage` 新增按会话维度聚合（会话 id、账号、模型、请求/失败、Prompt/Completion/合计 token、扣除积分、首末活跃时间），用量页新增「按会话」维度；持久化与滚动收敛沿用小时/日分桶规则。
-23. **预告式收尾救援（narration）**：带工具上下文的流式回答在 `finish_reason=stop`、正文停在预告句（冒号/省略号/未闭合代码块/「我将…」承诺句）且未向用户提问时，把已输出正文作为 assistant 前缀、补一条内部续写指令向同一账号续写，续写内容接入同一条 SSE（每次请求最多 2 次）；`features.narration_enabled`（默认 true，面板可关）。
-24. **零输出守卫**：上游 200 流正文/思考/工具调用全空且 `finish_reason=length` 时整条流扣在网关内不发客户端，自动换号重发；全部失败返回 502 `upstream_parse`。
-25. **6020/6021 排队内等待**：上游 `queue.waiting` / `6020` 归为忙等类，按 `data.retry_after`（或 Retry-After 头）在网关内等待一轮后同号重试一次（`upstream.busy_wait_seconds`，默认 60，0 = 关闭）。
-26. **账号 ZIP 导出 / 导入 / 整批回滚**：`GET /panel/api/export/zip` 导出 `auths/workbuddy-<uid>.json` + manifest；`POST /panel/api/import/zip` 导入前自动快照到 `zip_backups/`；`POST /panel/api/import/rollback` 可按批次恢复。面板导入弹窗与账号页提供对应按钮。
-27. **任务历史前端与三档到期提醒**：任务中心新增「任务历史」表（时间/账号/域/任务/触发/状态/备注，可按 UID/任务筛选）；到期提醒按 1 天 / 3 天 / 7 天三档分级。
-28. **客户端接入页**：配置页顶部新增 Base URL / 模型 / 一键复制 curl 卡片。
-29. **批量暂停/恢复选号**：账号池支持按当前状态筛选批量暂停/恢复。
-30. **配置页排版重构**：配置页按语义分节并使用响应式卡片栅格，补充阶段二池参数（保留积分、每日预算、出站节拍、窗口额度避让、连坐暂停时长）与 `models.routes` 的可视化表单。
-31. **任务扫描与余额刷新提速**：任务扫描（`tasks/scan_all`、执行队列预扫描）优先单次小程序口径列表请求（mp 为默认口径超集，失败/空回退默认口径），扫描与队列扫描并发上限 3；余额刷新并发 3 并保留 600ms 起跑节拍，同时加单飞避免后台与手动刷新重复打上游。
+一次集中升级：客户端指纹对齐 · 账号池风控 · 流式可靠性 · 观测与运维 · 任务扫描提速。旧 `config.json` 可直接升级，无需改配置。
+
+#### 一、账号池与风控
+
+- **11140 连坐保护**：HTTP 错误与 SSE 错误帧同时命中 `code=11140` 与账号受限文案时立即停手（不再换号把下一个号也送进风控）；同域 15 分钟内 ≥2 个不同账号被限 → 该域暂停派发 `upstream.restriction_hold_seconds`（默认 `1800` 秒），期间新请求返回 503 + `Retry-After`。
+- **连坐手动解除**：新增 `POST /panel/api/restriction/release`；`/panel/api/overview` 透出 `restriction_cn_sec` / `restriction_global_sec`，面板顶部显示暂停横幅与解除按钮。
+- **每账号出站最小间隔（带抖动）**：`pool.min_dispatch_interval` / `pool.min_dispatch_jitter`（默认 `0s` 关闭）给同一账号的出站请求排队留节拍；`pool.dispatch_max_wait`（默认 `2s`）等不到节拍就放弃等待、直接出站（不累积延迟）。
+- **每日积分预算**：`pool.daily_credit_limit`（默认 `0` = 关闭）限制单账号单日可消耗积分，超预算的账号跳过选号。
+- **保留积分阈值与软线**：`pool.reserve_credits`（硬线）/ `pool.reserve_credits_soft`（软线：仅新会话生效，已绑定会话可继续用到硬线），余额不足时跳过选号；免费模型豁免。
+- **模型窗口额度避让**：解析流式 `usage.quota`（`percent` / `reset_at`），达到 `pool.model_quota_skip_percent`（默认 `0` = 关闭）后，该账号对该模型避让到 `reset_at`。
+- **延迟感知选号**：按账号流式 TTFB 的 EWMA 降低慢号权重（临期账号豁免），成功流写入新样本。
+- **按模型清冷却**：新增 `POST /panel/api/accounts/{uid}/clear_cooldown`（body `{"model":"..."}`，空 = 清该账号全部模型级冷却），对应 pool 方法 `ClearModelCooldown`。
+
+#### 二、流式可靠性
+
+- **零输出守卫**：上游 200 流正文 / 思考 / 工具调用全空且 `finish_reason=length` 时，整条流扣在网关内不发客户端，自动换号重发；全部失败返回 502 `upstream_parse`。
+- **6020 / 6021 排队内等待**：`queue.waiting` / `6020` 归入忙等类，按 `data.retry_after`（或 `Retry-After` 响应头）在网关内等一轮后同号重试一次（`upstream.busy_wait_seconds`，默认 `60`，`0` = 关闭）。
+- **预告式收尾救援（narration）**：带工具上下文的流式回答，`finish_reason=stop`、正文停在预告句（冒号 / 省略号 / 未闭合代码块 / 「我将…」承诺句）且未向用户提问时，把已输出正文当作 assistant 前缀 + 一条内部续写指令向同一账号续写，续写内容接入同一条 SSE（每请求最多 2 次，结构未闭合类只 1 次）。开关 `features.narration_enabled`（默认 `true`）。
+- **`finish_reason=abort/aborted` 记为流失败**：不再算成功、不绑定粘性；请求日志新增 `finish_reason` 字段。
+
+#### 三、观测与运维
+
+- **余额趋势采样**：新增 `internal/balance`（30 分钟一个采样点，保留 30 天细粒度 + 365 天日粒度，落盘 `balance_history.json`）；新端点 `GET /panel/api/balance_history?days=30`。
+- **任务历史**：新增 `internal/taskhist`（一次真实尝试一行，按日 JSONL 落 `data/task_history/`），签到 / 活跃上报写入结构化记录；`GET /panel/api/task_history?uid=&task=&limit=`（默认 200，上限 1000），面板任务中心新增「任务历史」表。
+- **任务到期提醒三档**：按 1 天 / 3 天 / 7 天分级（已过期 / 最后一天 / 3 天内 / 7 天内）。
+- **账号 ZIP 导出 / 导入 / 整批回滚**：`GET /panel/api/export/zip`（`auths/workbuddy-<uid>.json` + manifest）、`POST /panel/api/import/zip`（导入前自动快照到 `zip_backups/`）、`POST /panel/api/import/rollback`（按批次恢复，缺省最近一批）。
+- **按会话归集用量成本**：`internal/usage` 新增会话维度（会话 id、账号、模型、请求 / 失败、prompt / completion / 合计 token、扣除积分、首末活跃时间），用量页新增「按会话」页签。
+- **模型路由表 `models.routes`**：按数组顺序首条命中，把客户端裸模型名改写到目标模型与域（匹配支持 `*` / `?` 通配，目标须带 `cn:` / `global:` 前缀），命中后禁止跨域回退；`/v1/models` 追加显式匹配到的别名条目（带 `routed_to`）；配置页新增「模型路由」多行编辑（每行 `匹配模式 => 目标`），热生效。
+- **付费变体单列**：解析上游 `ModelRateLimitCap.lines` 的 `paidId / freeId`，`/v1/models` 列出付费变体并带 `paid_variant_of` 字段，面板模型列表加「付费变体」标签。
+- **每轮补签卡上限**：`schedule.makeup_cards_per_round`（默认 `0` = 不限），连登补签一轮最多消耗 N 张补签卡，面板可改并热生效。
+- **主题三态**：面板主题按钮改为「跟随系统 → 浅色 → 深色」三态循环。
+- **批量暂停 / 恢复选号**：账号池支持按当前筛选结果批量暂停 / 恢复。
+- **客户端接入页**：配置页顶部新增 Base URL / 模型 / 一键复制 curl 卡片。
+- **配置页排版重构**：按语义分节 + 响应式卡片栅格，补齐第二阶段池参数（保留积分、每日预算、出站节拍、窗口额度避让、连坐暂停时长）与 `models.routes` 的控件。
+
+#### 四、任务与性能
+
+- **积分任务一键执行 429 限流修复**：`runAutoAll` 改为每轮只拉一次默认口径 + 一次小程序口径任务列表并合并快照，只执行账号当前实际存在的任务，不再按 30 个注册动作逐个查列表（此前十几记连发触发上游 IP 级 429，表现为「跳过 11 / 失败 19」）。
+- **任务列表读取节流与退避**：`ListTasks` / `ListTasksMP` 加全局最小请求间隔（600ms）与 429 `soft_rate` 退避重试（2s / 5s / 10s，仅只读列表）；维护类批量任务（签到 / 保活 / 余额刷新）串行并加账号间隔，扫描 / 清扫并发有界。
+- **任务扫描与余额刷新提速**：任务扫描优先单次小程序口径列表（mp 为默认口径超集，失败 / 空回退默认口径），扫描与队列扫描并发 3；余额刷新 3 并发 + 600ms 起跑节拍 + 单飞（同一时刻只跑一轮）。17 账号实测：余额刷新 19.3s → 2.5s、任务扫描 23.2s → 9.9s。
+- **新增自动任务 `Buddy_APP_Click`**（发现应用）：复用 Buddy 应用五连事件上报；后端动作表与前端 `AUTO_TASKS` 同步登记。
+- **对齐 WorkBuddy 5.13.1 客户端指纹**：CN 版本段升至 5.13.1（内置 CLI 2.185.0），Global 版本段升至 5.12.5（CLI 保持 2.181.0）；UA 按 realm 分叉（CN 双段 `WorkBuddy`，Global 第二段 `workbuddy-ai`）；`/v3/config` 改为 RPC 层三段式 UA 并按 CN 补 `X-Requested-With: XMLHttpRequest`；CN 签到 UA 改为 Electron 全串。
+- **桌面端上报指纹按 realm 更新**：CN 5.13.1（commit `61cd03a9…` / releaseDate `1796898248490`）、Global 5.12.5（commit `fa32a818…` / releaseDate `1797266420316`）；`X-Domain` 改为裸主机名，CN 带 `qimei36`；补齐 osVersion / cpuModel / cpuCores / memorySize 等字段。
+- **积分余额聚合只统计积分包**：`CreditPackages` 与 `UserResourceSnapshot` 读取 `CapacityUnit`，过滤掉 `point` 资源点包，避免总额 / 到期桶虚高。
+
+#### 本版新增配置一览（默认值全部兼容旧配置）
+
+| 字段 | 默认 | 作用 |
+|---|---|---|
+| `upstream.restriction_hold_seconds` | `1800` | 同域多号被 11140 限制后暂停派发的时长 |
+| `upstream.busy_wait_seconds` | `60` | 6020 / 6021 排队内等待一轮的上限（`0` = 不等） |
+| `features.narration_enabled` | `true` | 预告式收尾救援开关 |
+| `pool.min_dispatch_interval` | `"0s"` | 每账号出站最小间隔 |
+| `pool.min_dispatch_jitter` | `"0s"` | 出站间隔抖动上限 |
+| `pool.dispatch_max_wait` | `"2s"` | 出站节拍最长等待，超时放弃节拍直接出站 |
+| `pool.reserve_credits` | `0` | 保留积分硬线（低于则不参与选号） |
+| `pool.reserve_credits_soft` | `0` | 保留积分软线（仅约束新会话） |
+| `pool.daily_credit_limit` | `0` | 单账号单日可消耗积分上限（`0` = 关闭） |
+| `pool.model_quota_skip_percent` | `0` | 模型窗口额度避让阈值（`0` = 关闭） |
+| `schedule.makeup_cards_per_round` | `0` | 一轮连登补签最多用掉的补签卡数（`0` = 不限） |
+| `models.routes` | `[]` | 有序模型路由表 `[{"match","target","override_catalog"}]` |
 
 ### `v1.16.1-panel`（2026-11-05 · 修复）
 
@@ -235,10 +268,13 @@ WorkBuddy2API 是一个自托管的 **OpenAI 兼容反向代理网关**，将腾
 |---|---|
 | 🔑 **OAuth 一键登录** | `login.sh` 设备授权流程，自动落盘凭证并重启容器加载新账号 |
 | 🔄 **多账号池** | 快过期积分加权 + 成本分层 + 加权随机选号，Top-5 候选 + 防惊群 |
+| 🧯 **风控与节拍** | 11140 连坐保护（受限即停手 + 同域多号被限暂停派发，面板可解除）、每账号出站最小间隔（带抖动、超时放弃等待）、每日积分预算、保留积分硬/软线、模型窗口额度避让、延迟感知选号 |
 | 🛡️ **熔断与冷却** | 429 软冷却 600s 起指数退避（封顶 `soft_rate_max`）、404 固定 60s 短冷却、402 硬冷却至次日 04:00、连续失败熔断、在途租约限流 |
 | 🧲 **会话粘性** | 同一会话（`conversation_id`）尽量绑定同一账号，TTL 滚动续期，失败自动解绑，可镜像 Redis 防重启丢失 |
 | ⏰ **定时任务** | 签到（09/21 点，末尾自动跑**连登管家**：兑换已解锁档位 + 抽完抽奖次数）+ 活跃上报（10 点，点亮连登 / 解锁领养 + streak 自检）+ 猫猫旅行（09/21 点，独立排程）+ token 保活（22 点），四类独立开关 |
 | ⚡ **流式 + 非流式** | 出站强制 `stream:true`；SSE 帧按规范白名单重建；非流式由本地聚合为单响应 |
+| 🧷 **流式可靠性** | 零输出守卫（200 全空且 `finish_reason=length` 扣流换号重发）、6020 / 6021 排队内等待、预告式收尾救援（narration）、`finish_reason=abort/aborted` 记为流失败 |
+| 🧭 **模型路由** | `models.routes` 有序路由表（`*` / `?` 通配，首条命中改写模型 + 域，`/v1/models` 追加 `routed_to` 别名）、付费变体单列（`paid_variant_of`） |
 | 🧠 **推理模型兼容** | DeepSeek 思维链注入（`thinking.type=enabled` + 默认档）、`reasoning_content` 多轮回填、effort 档位自动降级 |
 | 🔍 **联网搜索** | `POST /v1/search/messages` 把上游 `/agenttool/v1/search` 包成 Anthropic Messages 兼容形态（DSH 等客户端的搜索 provider 零改动接入）；复用账号池选号 / 在途租约 / token 刷新 / 错误冷却，出站请求头对齐官方客户端 |
 | 💬 **系统提示词体系** | 网关自有提示词替换客户端 system（默认 `custom`），从源头消灭 system 来源的内容误报；`passthrough` 遇拦截自动降级重试 |
@@ -364,6 +400,9 @@ WorkBuddy2API 是一个自托管的 **OpenAI 兼容反向代理网关**，将腾
 | **安全加固** | 常量时间密钥比较（`internal/httpauth`）、CSP 与安全响应头、UID 白名单防路径穿越、前端属性转义修复 |
 | **领养前置修复** | 上游 `travelAdopt` 缺 report 前置导致领养恒失败于 `first_buddy task not completed yet`；本分支修正后实测 +300 到账（3/3 账号） |
 | **原生工具调用标记还原** | 上游（DeepSeek 系）的工具调用原生语法是带全角竖线的标记文本，**仅在请求声明了 `tools` 时**才被上游解析成结构化 `tool_calls`。实测 `tools` 声明在中转环节（Responses → chat/completions 等）丢失是常态，此时模型仍想调工具，标记就以纯文本落进 `content`——Codex 这类只执行结构化 `function_call` 的客户端会把它当普通正文写进会话历史，回合直接结束、工具一次都没跑。网关在出站响应里识别并还原成 `tool_calls`（流式与非流式都覆盖） |
+| **风控连坐与出站节拍** | 11140 连坐保护（命中受限立即停手；同域 15 分钟内 ≥2 个账号被限即暂停该域派发，面板可解除）、每账号出站最小间隔（带抖动）、每日积分预算、保留积分硬/软线、模型窗口额度避让、延迟感知选号 |
+| **流式可靠性** | 零输出守卫（上游 200 全空且 `finish_reason=length` 时扣流换号重发）、6020 / 6021 排队内等待、预告式收尾救援（narration）、`finish_reason=abort/aborted` 记为流失败 |
+| **观测与运维** | 余额趋势采样（`/panel/api/balance_history`）、任务历史（`internal/taskhist` + `/panel/api/task_history`）、到期提醒三档、账号 ZIP 导出 / 导入 / 整批回滚、按会话归集用量成本、模型路由表 `models.routes`、付费变体单列、主题三态、客户端接入卡片、批量暂停 / 恢复选号 |
 
 ### 同步上游
 
@@ -582,11 +621,18 @@ curl -s http://localhost:7863/v1/search/messages \
 | `schedule.keepalive_enabled` | `true` | token 保活总开关 |
 | `schedule.blackcat_enabled` | `true` | 夜猫子总开关 |
 | `schedule.include_disabled_in_tasks` | `false` | 让**保号类**四任务（签到 / 活跃上报 / token 保活 / 余额刷新）对**已禁用**账号也执行——「禁用」只关选号，不停保号。`false`（默认）保持「禁用的跳过」 |
+| `schedule.makeup_cards_per_round` | `0` | 一轮连登补签最多消耗的补签卡数；`0` = 不限（内部硬上限 30），负值报错 |
+| `schedule.task_sweep_enabled` | `true` | 任务补领清扫开关（定时扫「已达标未领」的任务并自动领奖） |
+| `schedule.task_sweep_minutes` | `15` | 任务补领清扫间隔（分钟）；`<=0` 回落 15 |
 | `upstream.timeout_seconds` | `120` | 短 RPC（刷新 / 签到 / 余额 / 模型列表）总时长上限 |
 | `upstream.header_timeout_seconds` | 回落 `timeout_seconds` | 聊天首字节前（响应头）上限 |
 | `upstream.idle_timeout_seconds` | `300` | 聊天流中空闲上限（活跃续命，静默断流） |
 | `upstream.user_agent` | 空 | 出站 User-Agent 覆盖（空 = 现状 `CLI/2.63.2 CodeBuddy/2.63.2`）。官网「使用端」列按出站 UA 服务端归因；官方 WorkBuddy 桌面 UA 为 `WorkBuddy/<version>`，需要时可配 |
+| `upstream.busy_wait_seconds` | `60` | 6020 / 6021 排队内等待一轮的上限（秒）；`0` = 不等、直接按忙等轮转 |
+| `upstream.restriction_hold_seconds` | `1800` | 同域 ≥2 个账号被 11140 限制后，该域暂停派发的时长（秒）；`0` = 不暂停 |
 | `features.sanitize_blacklist_fingerprints` | `true` | 出站请求体黑名单指纹脱敏 |
+| `features.narration_enabled` | `true` | 预告式收尾救援（narration）开关，见[流式行为细节](#流式行为细节) |
+| `models.routes` | `[]` | 有序模型路由表：`[{"match":"gpt-*","target":"global:gpt-5.2","override_catalog":false}]`。`match` 支持 `*` / `?` 通配、不带域前缀；`target` 须带 `cn:` / `global:` 前缀；按数组顺序**首条命中**把裸模型名改写到目标模型与域，命中后禁止跨域回退；`/v1/models` 追加显式匹配到的别名条目（带 `routed_to`）。面板「模型路由」多行编辑保存即热生效 |
 | `models.hidden` | `[]` | 模型黑名单：不对外暴露的模型。裸名=两域都藏；`"cn:xxx"`/`"global:xxx"`=只藏该域。`GET /v1/models` 列表过滤 + `POST /v1/chat/completions` 点名拒绝（400 `model_unavailable`）。面板保存后热生效 |
 | `prompt.mode` | `custom` | 系统提示词模式：`custom` = 网关用自有提示词替换客户端 system；`append` = 开头连续 system/developer 块后插网关提示词（既有消息逐字不动）；`passthrough` = 透传客户端原始 system（降级重试仍切中性提示词） |
 | `prompt.file` | 空 | 提示词文件路径；空 = 内置默认（约 2KB）；路径非空但不可读 → 启动报错 |
@@ -608,6 +654,13 @@ curl -s http://localhost:7863/v1/search/messages \
 | `pool.account_order.domestic` / `international` | `[]` | 对应地区的 UID 优先顺序；未列出账号按 UID 排序追加；只用于轮询和顺序耗尽 |
 | `pool.prefer_expiring` | `true` | 快过期积分加权：窗口内仍有有效快过期批次的账号，选号权重 ×3（虚拟实例）；不按到期时间排序、与批次金额无关；是软偏好，弱于会话粘性与模型成本分层（#101） |
 | `pool.expiring_soon` | `168h` | 快过期加权窗口：仅窗口内仍有有效批次的账号命中上述 ×3；窗口开大 → 命中账号变多、偏好被稀释；留空或 `0` 关闭 |
+| `pool.min_dispatch_interval` | `"0s"` | 同一账号两次出站的最小间隔（`0s` = 关闭）；超过 `dispatch_max_wait` 的上限会被钳制 |
+| `pool.min_dispatch_jitter` | `"0s"` | 出站间隔的随机抖动上限（`0s` = 不加抖动）；实际间隔 = interval + rand(0, jitter) |
+| `pool.dispatch_max_wait` | `"2s"` | 出站节拍最长等待；等不到就放弃节拍直接出站（不把延迟转嫁给客户端）。`>60s` 启动报错 |
+| `pool.reserve_credits` | `0` | **保留积分硬线**：账号积分 `<=` 该值时不再参与选号（含已绑定会话）；`0` = 关闭。免费模型豁免 |
+| `pool.reserve_credits_soft` | `0` | **保留积分软线**：仅新会话选号时生效，已绑定会话可继续用到硬线；低于硬线时按硬线处理；`0` = 关闭 |
+| `pool.daily_credit_limit` | `0` | **每日积分预算**：单账号单日可消耗积分上限（按自然日累计 `usage.credit`）；`0` = 关闭，超预算跳过选号 |
+| `pool.model_quota_skip_percent` | `0` | **模型窗口额度避让**：流式 `usage.quota.percent` 达到该百分比后，该账号对该模型避让到 `reset_at`；`0` = 关闭，`100` = 只在用尽时避让 |
 | `session_sticky.enabled` | `true` | 会话粘性路由开关 |
 | `session_sticky.ttl` | `30m` | 会话绑定 TTL（滚动续期） |
 | `session_sticky.gc_interval` | `5m` | 过期绑定 GC 周期 |
@@ -911,11 +964,11 @@ http://127.0.0.1:7863/panel/
 | 视图 | 功能 |
 |---|---|
 | **账号池** | 统计条（账号总数 / 可用 / 冷却中 / 已禁用 / 积分剩余·总额 / 粘性会话）+ 账号表：健康色条与状态标签（可用 / 限流冷却 / 积分冷却 / 熔断 / 连败降权 / 已禁用）、积分量条、成功·失败计数、在途、最近一次用量（次数 / token / 延迟 / 速率）、最近成功时间；单号操作 签到 / 余额 / 任务 / 解冻 / 禁用 / 移除；批量「全部签到」「旅行巡检」「活跃上报」「全部保活」；下方**模型锁池**表列出被上游按模型限流的模型（整池不可用 / 没号可用 / 部分限流）、可选与总数、锁定账号数、最早解锁与全池解锁倒计时、限流原因，无锁定时显示「所有模型均可选」；账号表支持按 全部 / 正在使用 / 暂停选号 / 已禁用 筛选 |
-| **用量** | 指标卡（请求数 / 总 token / prompt / completion / 失败尝试 / 平均延迟，含占比与吐字速率）+ **Token 时序图**（渐变堆叠柱、均值参考线、峰值标注、悬停看单桶明细）+ **用量明细**（按账号 / 按模型 / 按域切换，可按合计 Token / 请求数 / 失败数 / 平均延迟排序，含 prompt·completion 占比条）+ **积分扣除历史**（按账号 / 按模型，折算「积分 / 1M Token」） |
+| **用量** | 指标卡（请求数 / 总 token / prompt / completion / 失败尝试 / 平均延迟，含占比与吐字速率）+ **Token 时序图**（渐变堆叠柱、均值参考线、峰值标注、悬停看单桶明细）+ **用量明细**（按账号 / 按模型 / 按域 / 按会话切换，可按合计 Token / 请求数 / 失败数 / 平均延迟排序，含 prompt·completion 占比条）+ **积分扣除历史**（按账号 / 按模型，折算「积分 / 1M Token」） |
 | **积分构成** | **积分到期分布**（按批次到期日聚合，颜色区分账号）+ **账号对比**（按来源归并的面额 / 余额 / 包数卡片与混合构成条）+ 逐包明细（按到期日排序，默认展开最近到期的 `panel.package_detail_limit` 个，其余与已用完的包折叠） |
-| **任务中心** | 成长任务队列：一键扫描全部账号待办（每条显示 `+N 分 +N 能`）→ 按账号排队执行（账号内串行，账号间可选并发 1-3），进度实时更新；另含开学季券码查询。详见 [任务中心](#-任务中心面板新视图) |
+| **任务中心** | 成长任务队列：一键扫描全部账号待办（每条显示 `+N 分 +N 能`）→ 按账号排队执行（账号内串行，账号间可选并发 1-3），进度实时更新；另含**任务历史**表（时间 / 账号 / 域 / 任务 / 触发 / 状态 / 备注，可按 UID 与任务筛选）与开学季券码查询。详见 [任务中心](#-任务中心面板新视图) |
 | **模型与档位** | 实时查询上游：每模型的积分倍率（含限时免费 / 夜间折扣等**生效价**与划线牌价）、默认思考档、支持的档位（含「off（可关）」）、上下文长度与最大输出；存在探测数据时最大输出列显示**实测上限与钳制告警**（见「探测模型真实输出上限」）。支持**按条件查询**：关键词（ID / 名称 / 描述 / 厂商 / 标签，空格分词 AND）、域（CN / Global）、能力（工具 / 视觉 / 思考 / 默认）、思考档位、价格（折扣 / 限时免费 / 打折），以及按倍率 / 上下文 / 最大输出 / ID 排序 |
-| **配置** | 在线编辑 config.json：服务（监听地址 / API 密钥 / 单账号明细条数）、定时任务（签到 / 保活 / 旅行 / 活跃 / 成长任务五类时点与开关 + 余额刷新间隔）、账号池与流量治理、上游与高级（超时 / 出站 UA / 提示词模式 / 指纹脱敏 / 粘性路由）、日志（调用来源记录开关） |
+| **配置** | 在线编辑 config.json：服务（监听地址 / API 密钥 / 单账号明细条数）、定时任务（签到 / 保活 / 旅行 / 活跃 / 成长任务五类时点与开关 + 余额刷新间隔）、账号池与流量治理、上游与高级（超时 / 出站 UA / 提示词模式 / 指纹脱敏 / 粘性路由 / 模型路由 `models.routes` / 连坐暂停与排队等待）、日志（调用来源记录开关）；顶部为**客户端接入**卡片（Base URL / 模型 / 一键复制 curl），各分节按响应式卡片栅格排列 |
 | **运行日志** | **请求记录表**（时间 / 结果 / 模型 / 账号 / **来源 IP** / **User-Agent** / 耗时 / Token / 积分 / 请求 ID），支持按 IP·UA·模型·账号·请求 ID 与结果筛选、读取条数、时间范围；下方 **运行日志** 按「任务 / 对话 / 系统」分频道，可开关自动滚动；**积分历史**（每次真实查到余额与上次比对，变动即留痕；顶部汇总今日/累计的**涨与消耗**，下方按账号列出今日涨 / 今日消耗 / 累计涨 / 累计消耗，累计持久化、不随流水条数上限滚动） |
 
 顶部另有「刷新」（向上游全量查询真实余额并回写；5 秒自动轮询只读内存，不打上游）与「添加账号」（浏览器内完成 OAuth 设备授权：显示授权链接 + 自动轮询，登录后凭证落盘并**热加载进池，免重启**，也支持导入 cockpit tools 导出的 JSON）。
@@ -945,8 +998,9 @@ http://127.0.0.1:7863/panel/
 
 来源信息比 token 计数敏感（IP 属个人信息），因此由 `logging.request_client_info` 控制，**缺省开启、热生效、面板「配置 → 日志」可关**；关闭后归档与面板都不再出现来源字段（老归档里没有该字段的条目显示 `—`）。
 
-**配置热生效**：保存配置后，`api_key`、`cooldown.soft_rate`、`features.sanitize_blacklist_fingerprints`、
-`models.hidden`、`logging.request_client_info`、`pool.*`（熔断/在途/权重）、`schedule.*`（时点/开关/余额刷新间隔）**立即生效，无需重启**；
+**配置热生效**：保存配置后，`api_key`、`cooldown.soft_rate`、`features.sanitize_blacklist_fingerprints`、`features.narration_enabled`、
+`models.hidden`、`models.routes`（模型路由表）、`logging.request_client_info`、`upstream.restriction_hold_seconds`、
+`pool.*`（熔断/在途/权重/保留积分/每日预算/窗口额度避让/出站节拍）、`schedule.*`（时点/开关/余额刷新间隔/每轮补签卡上限）**立即生效，无需重启**；
 涉及进程装配期依赖的字段（`listen`、`auth_dir`、`state_file`、`upstream.*`、`upstash.*`、`session_sticky.ttl`）
 保存后会提示"需重启进程生效"。配置写入采用「深合并且原子替换」：只更新面板表单覆盖的键，
 用户手写的未知键与其余字段原样保留。
@@ -957,11 +1011,12 @@ http://127.0.0.1:7863/panel/
 
 | 分组 | 端点 |
 |---|---|
-| 只读 | `GET overview` · `GET usage`（`hours` 或 `from`/`to`）· `GET packages` · `GET models` · `GET model_probes` · `GET logs` · `GET request_metrics` · `GET request_logs`（`limit` / `outcome` / `account` / `model` / `client_ip` / `user_agent` / `from` / `to`）· `GET config` · `GET tasks/queue` · `GET school/vouchers` |
-| 账号运维 | `POST accounts/{uid}/checkin` · `balance` · `revive` · `disable` · `remove`；`POST checkin_all` · `travel_all` · `activity_all` · `keepalive_all` · `balance_all` |
+| 只读 | `GET overview` · `GET usage`（`hours` 或 `from`/`to`）· `GET balance_history`（`days` ≤30，余额趋势）· `GET packages` · `GET models` · `GET model_probes` · `GET logs` · `GET request_metrics` · `GET request_logs`（`limit` / `outcome` / `account` / `model` / `client_ip` / `user_agent` / `from` / `to`）· `GET config` · `GET tasks/queue` · `GET task_history`（`uid` / `task` / `limit` ≤1000）· `GET school/vouchers` |
+| 账号运维 | `POST accounts/{uid}/checkin` · `balance` · `revive` · `clear_cooldown`（body `{"model":"..."}`，空 = 清全部模型冷却）· `pause` · `resume` · `disable` · `remove`；`POST checkin_all` · `travel_all` · `activity_all` · `keepalive_all` · `balance_all` |
+| 风控 | `POST restriction/release`（手动解除 11140 连坐暂停；`overview` 透出 `restriction_cn_sec` / `restriction_global_sec`） |
 | 补偿 | `GET compensation`（逐号查补偿状态，**只读**）；`POST accounts/{uid}/compensation`（单号领）；`POST compensation_all`（全量领，返回 `summary{claimed,skipped,errored,credit}`——**先看 `errored` 再看 `claimed`**，否则会把「全部查询失败」说成「没有待领补偿」） |
 | 任务 | `GET accounts/{uid}/tasks`；`POST accounts/{uid}/tasks/accept` · `accept_all` · `claim` · `auto` · `auto_all`；`POST tasks/scan_all` · `tasks/run_queue` |
-| 添加账号 | `POST login/start` · `GET login/poll` · `GET login/regions` · `POST import/cockpit` |
+| 添加账号 | `POST login/start` · `GET login/poll` · `GET login/regions` · `POST import/cockpit` · `GET export/zip`（导出 `auths/workbuddy-<uid>.json` + `manifest.json`）· `POST import/zip`（multipart 字段 `file`；导入前自动快照到 `zip_backups/`，返回批次 id）· `POST import/rollback`（`?id=`，缺省最近一批：恢复快照并移除快照外的新凭证） |
 | 写入 | `POST config`（校验 → 落盘 → 热应用，返回需重启字段清单）· `POST usage/save`（立即把内存用量落盘） |
 
 账号运维操作均落到池既有入口（`Revive`/`Disable`/`Remove` 等），与 `/status` 观测口径一致。
@@ -999,6 +1054,10 @@ http://127.0.0.1:7863/panel/
 - 保证恰好一个 `data: [DONE]`（上游漏发时兜底补写）；空流先写一帧 `error` 再补 `[DONE]`
 - 非流式请求由本地聚合完整 SSE 流为单 `chat.completion` 响应（含 `reasoning_content` / `tool_calls`）
 - 正文里的原生工具调用标记在透传前还原为 `delta.tool_calls`（见「原生工具调用标记还原」）：命中时一帧会拆成「正文帧 + N 个调用帧 + 收尾帧」，上游的 `finish_reason: stop` 改写为 `tool_calls` 且排在调用帧之后；未命中时逐字节透传
+- **零输出守卫**：上游 200 流的正文 / 思考 / 工具调用全空且 `finish_reason=length` 时，整条流扣在网关内不发客户端，自动换号重发；全部轮转失败返回 502 `upstream_parse`
+- **6020 / 6021 排队内等待**：`queue.waiting` / 业务码 `6020` 归入忙等类（不罚号），按 `data.retry_after`（或 `Retry-After` 头）在网关内等一轮后**同号**重试一次，上限 `upstream.busy_wait_seconds`（默认 60s，`0` = 不等）；一轮仍忙则轮转
+- **预告式收尾救援（narration）**：带工具上下文的流式回答，`finish_reason=stop`、正文停在预告句（冒号 / 省略号 / 未闭合代码块 / 「我将…」承诺句）且未向用户提问时，把已输出正文当作 assistant 前缀 + 内部续写指令向同一账号续写，续写内容接入同一条 SSE（每请求最多 2 次，结构未闭合类只 1 次；`features.narration_enabled` 可关）
+- **`finish_reason=abort/aborted` 记为流失败**：不算成功、不绑定粘性；请求日志新增 `finish_reason` 字段
 
 ### 上游端点
 
