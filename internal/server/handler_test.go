@@ -971,6 +971,29 @@ func TestChatModelForbiddenByAccountTypeReturns400(t *testing.T) {
 }
 
 func TestModelsEndpoint(t *testing.T) {
+	// 目录缓存预置：不打真实上游（CN 模型目录在无网络/被墙/被 401 的环境里必然拉不到，
+	// 这个用例此前因此随环境时红时绿；CI 上同样会挂）。缓存 TTL 内 fetchDynamicModels
+	// 直接返回 ids，零网络调用。
+	dynamicModelsCache.Lock()
+	dynamicModelsCache.ids = []upstream.ModelInfo{
+		{ID: "glm-5.2", ContextWindow: 200000, MaxTokens: 8192},
+		{ID: "glm-5.1", ContextWindow: 200000, MaxTokens: 8192},
+		{ID: "deepseek-v4.1", ContextWindow: 128000, MaxTokens: 8192},
+		{ID: "kimi-k2", ContextWindow: 128000, MaxTokens: 8192},
+		{ID: "hunyuan-t2", ContextWindow: 128000, MaxTokens: 8192},
+		{ID: "glm-5.2-paid", ContextWindow: 200000, MaxTokens: 8192, PaidVariantOf: "glm-5.2"},
+	}
+	dynamicModelsCache.fetched = time.Now()
+	dynamicModelsCache.lastFail = time.Time{}
+	dynamicModelsCache.Unlock()
+	t.Cleanup(func() {
+		dynamicModelsCache.Lock()
+		dynamicModelsCache.ids = nil
+		dynamicModelsCache.fetched = time.Time{}
+		dynamicModelsCache.lastFail = time.Time{}
+		dynamicModelsCache.Unlock()
+	})
+
 	h := NewHandler(Config{Pool: testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999}), Upstream: upstream.New()})
 	req := httptest.NewRequest("GET", "/v1/models", nil)
 	rec := httptest.NewRecorder()
@@ -988,13 +1011,23 @@ func TestModelsEndpoint(t *testing.T) {
 		t.Errorf("models count=%d", len(data))
 	}
 	found := false
+	paidOf := ""
 	for _, m := range data {
-		if m.(map[string]any)["id"] == "cn:glm-5.2" {
+		mm := m.(map[string]any)
+		if mm["id"] == "cn:glm-5.2" {
 			found = true
+		}
+		if mm["id"] == "cn:glm-5.2-paid" {
+			if v, ok := mm["paid_variant_of"].(string); ok {
+				paidOf = v
+			}
 		}
 	}
 	if !found {
 		t.Error("cn:glm-5.2 missing")
+	}
+	if paidOf != "cn:glm-5.2" {
+		t.Errorf("付费变体应带 paid_variant_of=cn:glm-5.2，实际 %q", paidOf)
 	}
 }
 
