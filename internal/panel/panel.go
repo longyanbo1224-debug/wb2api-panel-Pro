@@ -113,6 +113,25 @@ type Panel struct {
 	// 任务中心执行队列（taskcenter.go）。
 	queueOnce sync.Once
 	q         *queueState
+
+	// balJob / scanJob 两个长耗时动作的后台进度（jobs.go）：POST 立刻返回，
+	// 前端轮询 /panel/api/balance_progress、/panel/api/tasks/scan_result 看进度。
+	balJob  asyncJob
+	scanJob asyncJob
+	// scanMu 护住最近一次扫描结果（扫描完成后 poller 才拿得到条目）。
+	scanMu      sync.Mutex
+	scanRes     []scanAccountItem
+	scanPending int
+
+	// mpProbe 缓存「小程序口径是否还有默认口径没有的任务码」的探针结论
+	// （taskcenter.go）：结论为「没有」时扫描每号只打一记列表请求，实测把
+	// 17 个账号的扫描从 34 记请求（≈20s）降到 17 记（≈10s）。
+	mpProbe struct {
+		sync.Mutex
+		set  bool
+		need bool
+		at   time.Time
+	}
 }
 
 // tryLockAccount 尝试锁定账号的任务执行；已在执行返回 false。
@@ -209,6 +228,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/tasks/auto", p.withAuth(p.accountTaskAuto))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/tasks/auto_all", p.withAuth(p.accountTaskAutoAll))
 	p.mux.HandleFunc("POST /panel/api/tasks/scan_all", p.withAuth(p.tasksScanAll))
+	p.mux.HandleFunc("GET /panel/api/tasks/scan_result", p.withAuth(p.tasksScanResult))
 	p.mux.HandleFunc("POST /panel/api/tasks/run_queue", p.withAuth(p.tasksRunQueue))
 	p.mux.HandleFunc("GET /panel/api/tasks/queue", p.withAuth(p.tasksQueueStatus))
 	p.mux.HandleFunc("GET /panel/api/school/vouchers", p.withAuth(p.schoolVouchers))
@@ -217,6 +237,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/activity_all", p.withAuth(p.activityAll))
 	p.mux.HandleFunc("POST /panel/api/keepalive_all", p.withAuth(p.keepaliveAll))
 	p.mux.HandleFunc("POST /panel/api/balance_all", p.withAuth(p.balanceAll))
+	p.mux.HandleFunc("GET /panel/api/balance_progress", p.withAuth(p.balanceProgress))
 	p.mux.HandleFunc("GET /panel/api/packages", p.withAuth(p.packages))
 	p.mux.HandleFunc("GET /panel/api/usage", p.withAuth(p.usage))
 	p.mux.HandleFunc("POST /panel/api/usage/save", p.withAuth(p.usageSave))
@@ -1102,18 +1123,39 @@ func (p *Panel) keepaliveAll(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
 }
 
-// balanceAll 手动全量刷新余额：并发查上游、写回池内 credits（含解冻语义），
-// 完成后返回——面板紧接着拉 overview 即是最新值。账号量小（个位数），
-// 同步等待（上限受短 RPC 超时约束）比"触发后盲刷"体验更确定。
+// balanceAll 手动全量刷新余额：**后台跑，POST 立刻返回**。
+//
+// 一轮全量刷新的耗时是「账号数 × 账号间摊平节奏」（17 个账号 × 600ms ≈ 10 秒，
+// 加上网络往返 12 秒，见 scheduler.RunBalanceRefreshNow）。早先这里同步等整轮，
+// 浏览器只能把按钮按在「刷新中…」上十几秒。现在：POST 只负责占位，前端轮询
+// /panel/api/balance_progress 把「刷新中 3/17」和逐个到位的余额刷上屏。
+// 已在跑的那一轮不会被再起一轮（单飞：回 running=true 让前端接着看同一轮）。
 func (p *Panel) balanceAll(w http.ResponseWriter, r *http.Request) {
 	if p.cfg.Scheduler == nil {
 		writeErr(w, http.StatusNotImplemented, "scheduler not available")
 		return
 	}
-	p.cfg.Scheduler.RunBalanceRefreshNow()
-	p.syncNicknames()
-	log.Printf("panel: 手动全量余额刷新完成")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": p.cfg.Pool.List()})
+	total := p.cfg.Scheduler.BalanceTargetCount()
+	if !p.balJob.begin(total) {
+		run, done, tot := p.balJob.snapshot()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "started": false, "running": run, "done": done, "total": tot,
+		})
+		return
+	}
+	go func() {
+		defer p.balJob.finish()
+		p.cfg.Scheduler.RunBalanceRefreshProgress(func(done, tot int) { p.balJob.progress(done, tot) })
+		p.syncNicknames()
+		log.Printf("panel: 手动全量余额刷新完成")
+	}()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true, "running": true, "total": total})
+}
+
+// balanceProgress 全量刷新余额的进度（前端 0.8s 轮询一次）。
+func (p *Panel) balanceProgress(w http.ResponseWriter, r *http.Request) {
+	run, done, tot := p.balJob.snapshot()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "running": run, "done": done, "total": tot})
 }
 
 // compensation 查询全部账号的补偿活动状态（**只读**，不发起任何领取）。

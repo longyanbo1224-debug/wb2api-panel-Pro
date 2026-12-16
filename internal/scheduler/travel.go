@@ -9,6 +9,7 @@ import (
 
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/auth"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/logfmt"
+	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/taskhist"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/upstream"
 )
 
@@ -106,9 +107,12 @@ func (s *Scheduler) travelDepart(a *auth.Auth, ts *upstream.TravelState) {
 	}
 	if err := s.cfg.Upstream.TravelDepart(a, travelLocationID); err != nil {
 		log.Printf("travel %s: depart: %v", logfmt.Label(a.UID, a.Nickname), err)
+		s.noteHistory(a, taskhist.TaskTravel, taskhist.TriggerSchedule, taskhist.StatusFailed, err, "猫猫旅行派出失败")
 		return
 	}
 	log.Printf("travel %s: depart ok location=%d", logfmt.Label(a.UID, a.Nickname), travelLocationID)
+	s.noteHistory(a, taskhist.TaskTravel, taskhist.TriggerSchedule, taskhist.StatusOK, nil,
+		fmt.Sprintf("猫猫旅行已派出（地点 %d）", travelLocationID))
 }
 
 // travelClaim 到站领奖（必须带 record_id）。
@@ -120,9 +124,12 @@ func (s *Scheduler) travelClaim(a *auth.Auth, ts *upstream.TravelState) {
 	reward, err := s.cfg.Upstream.TravelClaim(a, ts.RecordID)
 	if err != nil {
 		log.Printf("travel %s: claim record=%d: %v", logfmt.Label(a.UID, a.Nickname), ts.RecordID, err)
+		s.noteHistory(a, taskhist.TaskTravel, taskhist.TriggerSchedule, taskhist.StatusFailed, err, "猫猫旅行到站领奖失败")
 		return
 	}
 	log.Printf("travel %s: claim ok record=%d reward=%d", logfmt.Label(a.UID, a.Nickname), ts.RecordID, reward)
+	s.noteHistory(a, taskhist.TaskTravel, taskhist.TriggerSchedule, taskhist.StatusOK, nil,
+		fmt.Sprintf("猫猫旅行到站领奖 +%d 积分", reward))
 }
 
 // travelAdopt 无猫时领养，链路：report → agreement → buddy/first。

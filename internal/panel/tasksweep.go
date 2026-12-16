@@ -23,10 +23,12 @@
 package panel
 
 import (
+	"fmt"
 	"log"
 	"sync"
 
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/auth"
+	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/taskhist"
 )
 
 // TaskSweepStats 一轮补领清扫的汇总（供日志与潜在的未来 HTTP 回执）。
@@ -179,11 +181,14 @@ func (p *Panel) sweepAccount(a *auth.Auth, uid string) (res sweepResult) {
 		}
 		if cErr != nil {
 			res.errors++
+			p.noteTaskHist(a, taskhist.TaskSweep, taskhist.TriggerSchedule, taskhist.StatusFailed, t.TaskCode, "领奖失败："+cErr.Error())
 			continue
 		}
 		res.credit += c
 		res.energy += e
 		res.claimed++
+		p.noteTaskHist(a, taskhist.TaskSweep, taskhist.TriggerSchedule, taskhist.StatusOK, t.TaskCode,
+			fmt.Sprintf("清扫补领 +%d 分 +%d 能", c, e))
 	}
 	return res
 }

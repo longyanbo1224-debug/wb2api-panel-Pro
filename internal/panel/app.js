@@ -1517,6 +1517,7 @@ const CFG_MAP = {
   balance_refresh_enabled: ['schedule', 'balance_refresh_enabled'], balance_refresh_minutes: ['schedule', 'balance_refresh_minutes'],
   task_sweep_enabled: ['schedule', 'task_sweep_enabled'], task_sweep_minutes: ['schedule', 'task_sweep_minutes'],
   makeup_cards_per_round: ['schedule', 'makeup_cards_per_round'],
+  task_list_gap_ms: ['schedule', 'task_list_gap_ms'], maintenance_gap_ms: ['schedule', 'maintenance_gap_ms'],
   include_disabled_in_tasks: ['schedule', 'include_disabled_in_tasks'],
   max_in_flight: ['pool', 'max_in_flight'], max_in_flight_global: ['pool', 'max_in_flight_global'],
   breaker_threshold: ['pool', 'breaker_threshold'],
@@ -2012,7 +2013,16 @@ $('btnRefresh').onclick = async () => {
   const b = $('btnRefresh');
   b.disabled = true; b.textContent = '刷新中…';
   try {
+    // 服务端已改成后台跑：POST 立刻返回，这里轮询进度并把逐个到位的余额刷上屏
+    // （整轮 ≈ 账号数 × 账号间节流间隔，17 个号约 10 秒，以前只能干等）。
     await api('balance_all', { method: 'POST' });
+    for (let i = 0; i < 150; i++) {
+      const st = await api('balance_progress');
+      if (!st.running) break;
+      b.textContent = '刷新中 ' + st.done + '/' + st.total;
+      await loadOverview(true);
+      await new Promise(res => setTimeout(res, 800));
+    }
     await loadOverview(true);
     toast('余额已从上游刷新', 'ok');
   } catch (e) { toast('刷新失败：' + e.message, 'err'); await loadOverview(true); }
@@ -2722,7 +2732,7 @@ $('btnVcRefresh').onclick = loadSchoolVouchers;
 /* 成长任务队列。lastQueueSeq 记录本页启动过的队列代次：执行结束后的残留 items
    （running=false 但 seq 停在旧值）不再回写视图——否则扫描结果 3 秒后被上一轮
    队列状态覆盖。 */
-let queueTimer = null, lastQueueSeq = 0;
+let queueTimer = null, lastQueueSeq = 0, queueStarting = false;
 const GROWTH_TITLES = {}; // code → 展示名（扫描时从任务列表带出）
 $('btnScanAll').onclick = async () => {
   const b = $('btnScanAll');
@@ -2731,8 +2741,17 @@ $('btnScanAll').onclick = async () => {
   if (queueTimer) { clearInterval(queueTimer); queueTimer = null; }
   b.disabled = true; b.textContent = '扫描中…';
   try {
-    const d = await api('tasks/scan_all', { method: 'POST' });
-    renderQueue(groupItems(d), null, '没有待办任务 🎉', '全部账号的成长任务与开学季活动都已完成，明日再来。');
+    // 服务端后台扫描（17 个号约 10 秒）：轮询进度，跑完那次响应里带 accounts。
+    await api('tasks/scan_all', { method: 'POST' });
+    let d = null;
+    for (let i = 0; i < 300; i++) {
+      d = await api('tasks/scan_result');
+      if (!d.running) break;
+      b.textContent = '扫描中 ' + d.done + '/' + d.total;
+      await new Promise(res => setTimeout(res, 800));
+    }
+    if (d && d.accounts) renderQueue(groupItems(d), null, '没有待办任务 🎉', '全部账号的成长任务与开学季活动都已完成，明日再来。');
+    else toast('扫描没有拿到结果，请再点一次', 'err');
   } catch (e) { toast(e.message, 'err'); }
   finally { b.disabled = false; b.textContent = '扫描待办'; }
 };
@@ -2741,14 +2760,23 @@ $('btnRunQueue').onclick = async () => {
   if (!confirm('扫描全部账号待办并排队执行（账号并发 ' + conc + '，账号内串行）。\n含真实对话的任务耗时较长，确认继续？')) return;
   const b = $('btnRunQueue');
   b.disabled = true; b.textContent = '启动中…';
+  // 扫描在服务端要十几秒（每账号任务列表 + 全局节流）：这期间 5 秒一次的
+  // refreshVisible→reattachQueueView 会看到 running=true 但 items 还没填，若照旧
+  // 渲染就把刚扫出来的待办表清成「还没有扫描过…」。所以占位期间不接管视图。
+  queueStarting = true;
   try {
     const r = await api('tasks/run_queue', { method: 'POST', body: JSON.stringify({ concurrency: conc }) });
     if (!r.started) { toast(r.message || '没有待办任务', 'ok'); return; }
     lastQueueSeq = r.seq || 0;
-    toast('队列已启动：' + r.total + ' 项（并发 ' + conc + '）', 'ok');
+    // 服务端现在把扫描也放到后台：响应里没有条目，轮询里「running 但无条目」
+    // 会显示「正在扫描待办…」，扫完那一 tick 自动把待办表画出来。
+    toast(r.total ? ('队列已启动：' + r.total + ' 项（并发 ' + conc + '）') : '已开始扫描全部账号待办…', 'ok');
+    if (r.items && r.items.length) {
+      renderQueue(groupsFromQueue(r.items), { items: r.items, running: true });
+    }
     startQueuePolling();
   } catch (e) { toast(e.message, 'err'); }
-  finally { b.disabled = false; b.textContent = '执行全部待办'; }
+  finally { queueStarting = false; b.disabled = false; b.textContent = '执行全部待办'; }
 };
 if ($('qcFilters')) $('qcFilters').addEventListener('click', ev => {
   const b = ev.target.closest('.chip');
@@ -2860,6 +2888,14 @@ function startQueuePolling() {
     // 只渲染本页启动过的那轮队列（刷新页面后不再接管旧队列）。
     if (lastQueueSeq && q.seq !== lastQueueSeq) return;
     if (q.running) {
+      // 扫描阶段（running=true 但条目还没填）不渲染列表：否则会把刚扫出来的
+      // 待办表清成空状态。只在进度条上说明正在扫描。
+      if (!(q.items || []).length) {
+        $('qProg').hidden = false;
+        $('qBarFill').style.width = '0%';
+        $('qProgText').textContent = '正在扫描待办…';
+        return;
+      }
       renderQueue(groupsFromQueue(q.items || []), q);
       return;
     }
@@ -2880,6 +2916,7 @@ function reattachQueueView() {
   (async () => {
     try {
       const q = await api('tasks/queue');
+      if (queueStarting) return; // 「执行全部待办」的 POST 还没回来（服务端正在扫描）
       if (queueTimer) return; // 轮询已在跑（跨视图不中断）
       if (q.started && q.running && (!lastQueueSeq || q.seq === lastQueueSeq)) startQueuePolling();
     } catch (e) { /* 静默 */ }
@@ -2887,11 +2924,22 @@ function reattachQueueView() {
 }
 
 /* ── 任务历史（结构化任务执行留痕）──────────────────────────────────── */
+// 任务枚举（internal/taskhist）→ 中文名；认不出的原样显示（新任务不会显示成空）。
+const TH_TASK_NAMES = { checkin: '签到', activity: '每日活跃', travel: '猫猫旅行', task: '成长任务', sweep: '领奖清扫' };
+const TH_TRIGGER_NAMES = { schedule: '定时', manual: '手动', startup: '启动', retry: '重试', account_add: '加号', unknown: '?' };
+function thTaskName(v) { return TH_TASK_NAMES[v] || v || ''; }
+function thTriggerName(v) { return TH_TRIGGER_NAMES[v] || v || ''; }
 async function loadTaskHistory() {
   if (!$('thBody')) return;
   const q = new URLSearchParams();
   const uid = $('thUid') ? $('thUid').value.trim() : '';
-  const task = $('thTask') ? $('thTask').value.trim() : '';
+  const taskRaw = $('thTask') ? $('thTask').value.trim() : '';
+  // 允许按中文名筛选（历史表显示的是中文名）：输入「签到」等价于 checkin。
+  let task = taskRaw;
+  if (task && TH_TASK_NAMES[task] === undefined) {
+    const hit = Object.keys(TH_TASK_NAMES).find(k => TH_TASK_NAMES[k] === task);
+    if (hit) task = hit;
+  }
   if (uid) q.set('uid', uid);
   if (task) q.set('task', task);
   q.set('limit', '200');
@@ -2907,8 +2955,8 @@ async function loadTaskHistory() {
             ? '<span class="tag ok">成功</span>'
             : '<span class="tag bad">失败</span>';
           return '<tr><td>' + esc(ts) + '</td><td title="' + esc(e.uid || '') + '">' + esc(who) +
-            '</td><td>' + esc(e.realm || '') + '</td><td>' + esc(e.task || '') +
-            '</td><td>' + esc(e.trigger || '') + '</td><td>' + st + (e.status ? ' ' + esc(e.status) : '') +
+            '</td><td>' + esc(e.realm || '') + '</td><td title="' + esc(e.task || '') + '">' + esc(thTaskName(e.task)) +
+            '</td><td title="' + esc(e.trigger || '') + '">' + esc(thTriggerName(e.trigger)) + '</td><td>' + st + (e.status ? ' ' + esc(e.status) : '') +
             '</td><td>' + esc(e.note || '') + '</td></tr>';
         }).join('')
       : '<tr><td colspan="7" class="note">没有匹配的记录</td></tr>';

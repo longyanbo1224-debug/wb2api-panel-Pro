@@ -124,6 +124,17 @@ type Scheduler struct {
 // 429 Too Many Requests、整批过半失败）。串行化并摊开后不再触发。测试可置 0。
 var maintenanceAccountGap = 600 * time.Millisecond
 
+// SetMaintenanceAccountGap 运行期调整维护类请求的账号间间隔（配置
+// schedule.maintenance_gap_ms 热生效）。全量刷余额的耗时 ≈ 账号数 × 本间隔：
+// 17 个账号配上 600ms 就是 10 秒出头。0 = 不等待（并发 3 直接跑满，容易触发
+// 上游 IP 限流）。
+func SetMaintenanceAccountGap(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	maintenanceAccountGap = d
+}
+
 // New 构建。
 func New(cfg Config) *Scheduler {
 	if len(cfg.CheckinHours) == 0 {
@@ -778,7 +789,43 @@ func poolExpiryBuckets(in []upstream.ExpiryBucket) []pool.ExpiryBucket {
 // 解冻语义与签到一致（ReenableIfCredits：余额 > 0 的冷却账号自动解冻），
 // 但不做签到、不刷新 token——只让"积分"这个观测量保持新鲜。
 // 供两类入口复用：后台周期任务（StartBalanceRefresh）与面板手动全量刷新。
-func (s *Scheduler) RunBalanceRefreshNow() {
+// balanceTarget 全量余额刷新的单个目标账号（池状态 + 凭证）。
+type balanceTarget struct {
+	st pool.Status
+	a  *auth.Auth
+}
+
+// balanceTargets 本轮全量余额刷新的目标账号集合（顺序同 Pool.List）。
+func (s *Scheduler) balanceTargets() []balanceTarget {
+	includeDisabled := s.includeDisabledInTasks()
+	var targets []balanceTarget
+	for _, st := range s.cfg.Pool.List() {
+		if st.Disabled && !includeDisabled {
+			continue
+		}
+		a := s.cfg.Pool.AuthByUID(st.UID)
+		if a == nil {
+			continue
+		}
+		targets = append(targets, balanceTarget{st: st, a: a})
+	}
+	return targets
+}
+
+// BalanceTargetCount 供面板给「刷新中 3/17」进度条取分母（口径与真正跑的
+// 那批目标一致，含「保号任务覆盖已禁用账号」开关的影响）。
+func (s *Scheduler) BalanceTargetCount() int { return len(s.balanceTargets()) }
+
+// RunBalanceRefreshNow 同步跑一轮全量余额刷新（调度器定时任务用）。
+func (s *Scheduler) RunBalanceRefreshNow() { s.runBalanceRefresh(nil) }
+
+// RunBalanceRefreshProgress 与 RunBalanceRefreshNow 同义，额外在每个账号回来
+// 后回调 onProgress(done, total)，供面板画进度条（POST 立刻返回，前端边看边刷）。
+func (s *Scheduler) RunBalanceRefreshProgress(onProgress func(done, total int)) {
+	s.runBalanceRefresh(onProgress)
+}
+
+func (s *Scheduler) runBalanceRefresh(onProgress func(done, total int)) {
 	// 单飞：同一时刻只跑一轮余额刷新。后台周期刷新与面板「刷新」按钮可能同时
 	// 触发，后来者等这一轮跑完直接返回（拿到的是同一批新鲜快照）。
 	s.balanceRunMu.Lock()
@@ -798,21 +845,15 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 	}()
 
 	expiringSoon := s.ExpiringSoonWindow()
-	includeDisabled := s.includeDisabledInTasks()
-	type balanceTarget struct {
-		st pool.Status
-		a  *auth.Auth
-	}
-	var targets []balanceTarget
-	for _, st := range s.cfg.Pool.List() {
-		if st.Disabled && !includeDisabled {
-			continue
+	targets := s.balanceTargets()
+	total := len(targets)
+	// 进度回调在多个 goroutine 里并发调用，收敛成一个原子计数。
+	var done atomic.Int64
+	noteDone := func() {
+		n := int(done.Add(1))
+		if onProgress != nil {
+			onProgress(n, total)
 		}
-		a := s.cfg.Pool.AuthByUID(st.UID)
-		if a == nil {
-			continue
-		}
-		targets = append(targets, balanceTarget{st: st, a: a})
 	}
 
 	// 并发 3 + 起跑节拍（相邻请求仍相隔 maintenanceAccountGap）：保留 IP 级
@@ -826,6 +867,7 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 		wg.Add(1)
 		go func(t balanceTarget) {
 			defer wg.Done()
+			defer noteDone()
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			paceMu.Lock()

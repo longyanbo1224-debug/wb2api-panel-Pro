@@ -36,6 +36,7 @@ import (
 
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/auth"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/logfmt"
+	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/taskhist"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/upstream"
 )
 
@@ -707,11 +708,13 @@ func (p *Panel) accountTaskAuto(w http.ResponseWriter, r *http.Request) {
 	}
 	isMP := isMPTaskCode(act.TaskCode)
 	if before.Claimed {
+		p.noteTaskHist(a, taskhist.TaskTask, taskhist.TriggerManual, taskhist.StatusAlready, act.TaskCode, "已完成（已领取）")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "skipped": true, "message": "该任务已领取过奖励"})
 		return
 	}
 	msg, err := act.run(p, a)
 	if err != nil {
+		p.noteTaskHist(a, taskhist.TaskTask, taskhist.TriggerManual, taskhist.StatusFailed, act.TaskCode, err.Error())
 		writeErr(w, http.StatusBadGateway, "执行失败: "+err.Error())
 		return
 	}
@@ -764,6 +767,13 @@ func (p *Panel) accountTaskAuto(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("panel: 任务动作 uid=%s code=%s progress %s -> %s claimable=%v claimed=%v",
 		uid, act.TaskCode, progressBefore, progressAfter, claimable, resp["claimed"])
+	{
+		note := msg
+		if m, ok := resp["message"].(string); ok && m != "" {
+			note = m
+		}
+		p.noteTaskHist(a, taskhist.TaskTask, taskhist.TriggerManual, growthNoteStatus(note, nil), act.TaskCode, note)
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 

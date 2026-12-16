@@ -46,6 +46,20 @@ var taskListGate struct {
 	last time.Time
 }
 
+// SetTaskListMinGap 运行期调整任务列表全局最小间隔（配置 schedule.task_list_gap_ms
+// 热生效）。0 关闭节流——扫描耗时正比于「请求数 × 本间隔」：17 个账号各一记列表
+// 请求时，600ms 就是约 10 秒的下限，调小到 250ms 约为 4 秒，代价是更容易撞
+// 上游 IP 限流（撞了会按 taskListRetryDelays 退避重试，只是更慢）。
+func SetTaskListMinGap(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	taskListMinGap = d
+}
+
+// TaskListMinGap 读当前任务列表最小间隔（测试保存/恢复用）。
+func TaskListMinGap() time.Duration { return taskListMinGap }
+
 // taskListPace 等待到距上次任务列表请求满 taskListMinGap。
 func taskListPace() {
 	if taskListMinGap <= 0 {
@@ -133,9 +147,10 @@ func (c *Client) ListTasks(a *auth.Auth) ([]Task, error) {
 // ListTasksMP 拉取小程序口径的任务列表（X-Client-Platform: miniprogram）。
 // 小程序限定任务（Sequential_Tasks_1「小程序首对话」/ school_season「校园日」等）
 // 仅在该口径下发——默认列表不出现，accept/claim 同样要求该头（缺头 accept 返回
-// task not found，上游 task_runner 实测）。**实测 mp 列表是默认口径的超集**
-// （含 RichMeow/Model_chat 等常规任务 + wb_wechat_oa_subscribe_task 等 mp 专属），
-// 合并时调用方须按 task_code 去重。
+// task not found，上游 task_runner 实测）。两记口径**互不包含**：mp 会多出
+// wb_wechat_oa_subscribe_task/school_season 等 mp 专属码，也会**漏掉**仅在默认
+// 口径下发的常规任务（实测 Buddy_APP_Click 只出现在 ListTasks 结果里）。所以调用
+// 方必须两记都打、按 task_code 去重合并，不能只取其一。
 func (c *Client) ListTasksMP(a *auth.Auth) ([]Task, error) {
 	return c.listTasksWithRetry(a, true)
 }

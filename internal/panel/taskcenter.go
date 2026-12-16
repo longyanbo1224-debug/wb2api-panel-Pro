@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/auth"
+	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/pool"
+	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/taskhist"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/upstream"
 )
 
@@ -54,22 +56,161 @@ func growthPending(t upstream.Task) bool {
 	return autoActionFor(t.TaskCode) != nil
 }
 
-// growthTasksForScan 扫描 / 队列共用的任务列表拉取：
-// 小程序口径（X-Client-Platform: miniprogram）列表实测是默认口径的超集，
-// 常规任务与 mp 专属任务一并下发，优先只打这一记 ListTasksMP；mp 失败或
-// 返回空时回退默认口径 ListTasks。相比默认 + mp 两记请求，扫描请求数减半，
-// 同时仍保持上游任务列表全局节流闸门（taskListMinGap）的摊平节奏。
-func (p *Panel) growthTasksForScan(a *auth.Auth) ([]upstream.Task, error) {
-	if mpTasks, mpErr := p.cfg.Upstream.ListTasksMP(a); mpErr == nil && len(mpTasks) > 0 {
-		return mpTasks, nil
+// growthTasksAll 单账号全量成长任务：默认口径 ∪ 小程序口径，按 task_code 去重。
+//
+// 不能只打 mp 一记：实测 ListTasksMP（X-Client-Platform: miniprogram）返回的
+// 列表更短——缺 Buddy_APP_Click 等仅在默认口径下发的常规任务。早先「mp 是默认
+// 口径超集，只打一记省请求」的假设是错的，会让任务中心扫描漏掉默认口径独有的
+// 可自动化任务（点「扫描」待办恒为 0，而账号池单号「任务」能领）。
+//
+// 2026-12-16 复测 17/17 个 CN 账号：mp ⊂ 默认口径（mp 恒缺 Buddy_APP_Click，
+// 且没有任何默认口径之外的任务码）。所以扫描默认走 growthTasksForScanFast
+// （只打默认口径一记，见那里注释），本函数留作「探到 mp 独有码」时的合并口径。
+func (p *Panel) growthTasksAll(a *auth.Auth) ([]upstream.Task, error) {
+	tasks, err := p.cfg.Upstream.ListTasks(a)
+	if err != nil {
+		// 默认口径失败时仍尽力合并 mp 口径（有则用，无则把默认口径的错误抛回去）。
+		if mpTasks, mpErr := p.cfg.Upstream.ListTasksMP(a); mpErr == nil && len(mpTasks) > 0 {
+			return mpTasks, nil
+		}
+		return nil, err
 	}
-	return p.cfg.Upstream.ListTasks(a)
+	if mpTasks, mpErr := p.cfg.Upstream.ListTasksMP(a); mpErr == nil {
+		seen := make(map[string]bool, len(tasks))
+		for _, t := range tasks {
+			seen[t.TaskCode] = true
+		}
+		for _, t := range mpTasks {
+			if seen[t.TaskCode] {
+				continue
+			}
+			tasks = append(tasks, t)
+			seen[t.TaskCode] = true
+		}
+	}
+	return tasks, nil
 }
 
-// tasksScanAll 扫描全部账号：成长任务（未完成+可自动化，含 mp 口径合并）。
-// 只读操作，并发拉取（账号数个位数）。
+// growthTasksForScan 扫描 / 队列共用的任务列表拉取：默认口径 ∪ 小程序口径合并
+// （口径互不包含，见 growthTasksAll 注释）。两记请求仍受上游任务列表全局节流
+// 闸门（taskListMinGap）约束，并发只是把网络往返摊平。
+func (p *Panel) growthTasksForScan(a *auth.Auth) ([]upstream.Task, error) {
+	return p.growthTasksAll(a)
+}
+
+// mpProbeTTL 口径探针结论的保鲜期：口径构成是账号池级别的属性，一天几变，
+// 15 分钟足够新鲜；过期重探一次（成本 2 记列表请求）。
+const mpProbeTTL = 15 * time.Minute
+
+// growthTasksForScanFast 扫描 / 队列的**提速版**拉取。
+//
+// 为什么能提速：每打一记任务列表都要过全局节流闸门（taskListMinGap，默认
+// 600ms），所以整轮扫描耗时 ≈ 请求数 × 600ms。原来每个账号要打「默认口径 +
+// mp 口径」两记 → 17 个账号 34 记 ≈ 20 秒。2026-12-16 实测 17/17 个 CN 账号
+// 都是 mp ⊂ 默认口径（mp 恒缺 Buddy_APP_Click，且没有默认口径之外的任务码），
+// 于是：先探一次（一个账号两记比对），若 mp 没有默认口径之外的任务码，其余
+// 账号就只打默认口径一记 → 17 记 ≈ 10 秒；一旦探到 mp 独有码（上游口径变了，
+// 例如 school_season 这类 mp 专属码重新下发），立刻回到两记合并，不漏任务。
+func (p *Panel) growthTasksForScanFast(a *auth.Auth) ([]upstream.Task, error) {
+	if p.mpProbeNeeded() {
+		return p.growthTasksAll(a)
+	}
+	tasks, err := p.cfg.Upstream.ListTasks(a)
+	if err != nil || len(tasks) == 0 {
+		// 默认口径失败或空：回到合并口径（含 mp，且错误语义与原来一致）。
+		return p.growthTasksAll(a)
+	}
+	return tasks, nil
+}
+
+// mpProbeNeeded 返回「本轮扫描是否需要为每个账号补打 mp 口径」。结论缓存
+// mpProbeTTL，探针本身挑一个可扫的 CN 个人账号比对两记列表（2 记请求）。
+// 探针失败一律返回 true（保守：宁可多打一记，也不要漏任务）。
+func (p *Panel) mpProbeNeeded() bool {
+	p.mpProbe.Lock()
+	if p.mpProbe.set && time.Since(p.mpProbe.at) < mpProbeTTL {
+		need := p.mpProbe.need
+		p.mpProbe.Unlock()
+		return need
+	}
+	p.mpProbe.Unlock()
+
+	need := p.probeMPNeeded()
+	p.mpProbe.Lock()
+	p.mpProbe.set, p.mpProbe.need, p.mpProbe.at = true, need, time.Now()
+	p.mpProbe.Unlock()
+	return need
+}
+
+// probeMPNeeded 打一次探针：找一个可扫账号，比对「默认口径」与「mp 口径」的
+// 任务码集合，返回 mp 是否有默认口径之外的任务码。
+func (p *Panel) probeMPNeeded() bool {
+	if p.cfg.Upstream == nil {
+		return true
+	}
+	for _, st := range p.cfg.Pool.List() {
+		if st.Disabled {
+			continue
+		}
+		a := p.cfg.Pool.AuthByUID(st.UID)
+		if a == nil || a.IsGlobal() || a.IsEnterprise() {
+			continue
+		}
+		def, err := p.cfg.Upstream.ListTasks(a)
+		if err != nil {
+			return true
+		}
+		mp, err := p.cfg.Upstream.ListTasksMP(a)
+		if err != nil || len(mp) == 0 {
+			return false
+		}
+		seen := make(map[string]bool, len(def))
+		for _, t := range def {
+			seen[t.TaskCode] = true
+		}
+		for _, t := range mp {
+			if !seen[t.TaskCode] {
+				log.Printf("panel: mp 口径出现默认口径之外的任务 %s → 扫描恢复两记合并", t.TaskCode)
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// tasksScanAll 扫描全部账号：成长任务（未完成+可自动化）。**后台跑，POST 立刻返回**。
+// 一轮扫描是「账号数 × 任务列表闸门间隔」，17 个账号约 10 秒；同步等的话按钮
+// 会卡在「扫描中…」上。现在 POST 只占位，前端轮询 /panel/api/tasks/scan_result
+// 看「扫描中 5/17」，跑完那一次响应里带 accounts 直接渲染。
 func (p *Panel) tasksScanAll(w http.ResponseWriter, r *http.Request) {
 	states := p.cfg.Pool.List()
+	total := 0
+	for _, st := range states {
+		if !st.Disabled {
+			total++
+		}
+	}
+	if !p.scanJob.begin(total) {
+		run, done, tot := p.scanJob.snapshot()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "started": false, "running": run, "done": done, "total": tot,
+		})
+		return
+	}
+	go func() {
+		defer p.scanJob.finish()
+		items, pending := p.scanAllAccounts(states)
+		p.scanMu.Lock()
+		p.scanRes, p.scanPending = items, pending
+		p.scanMu.Unlock()
+		log.Printf("panel: 队列扫描完成：全部账号待办 %d 项", pending)
+	}()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true, "running": true, "total": total})
+}
+
+// scanAllAccounts 扫描主体：并发拉每账号的任务列表，汇总待办。
+func (p *Panel) scanAllAccounts(states []pool.Status) ([]scanAccountItem, int) {
 	items := make([]scanAccountItem, len(states))
 	var wg sync.WaitGroup
 	// 并发上限 3：配合 upstream 任务列表全局节流闸门（相邻请求至少间隔
@@ -82,6 +223,7 @@ func (p *Panel) tasksScanAll(w http.ResponseWriter, r *http.Request) {
 		wg.Add(1)
 		go func(i int, uid string) {
 			defer wg.Done()
+			defer p.scanJob.tick()
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			a := p.cfg.Pool.AuthByUID(uid)
@@ -99,9 +241,9 @@ func (p *Panel) tasksScanAll(w http.ResponseWriter, r *http.Request) {
 			if a.IsEnterprise() {
 				return
 			}
-			// 任务列表只拉一记：mp 口径实测是默认口径的超集（常规任务 + mp 专属
-			// 任务一并下发），优先走 ListTasksMP；失败或空列表时回退默认口径。
-			tasks, err := p.growthTasksForScan(a)
+			// 任务列表：默认口径（探针判定 mp 口径无额外任务码时只打一记，见
+			// growthTasksForScanFast；探到 mp 独有码则自动回到两记合并）。
+			tasks, err := p.growthTasksForScanFast(a)
 			if err != nil {
 				it.GrowthErr = err.Error()
 			} else {
@@ -118,8 +260,24 @@ func (p *Panel) tasksScanAll(w http.ResponseWriter, r *http.Request) {
 	for _, it := range items {
 		pending += len(it.Growth)
 	}
-	log.Printf("panel: 队列扫描完成：全部账号待办 %d 项", pending)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": items, "pending_count": pending})
+	return items, pending
+}
+
+// tasksScanResult 扫描进度 + 最近一次扫描结果（前端轮询）。
+// accounts 只在 running=false 时给（跑完那一次），避免前端拿半截结果渲染。
+func (p *Panel) tasksScanResult(w http.ResponseWriter, r *http.Request) {
+	run, done, total := p.scanJob.snapshot()
+	resp := map[string]any{"ok": true, "running": run, "done": done, "total": total}
+	if !run {
+		p.scanMu.Lock()
+		items, pending := p.scanRes, p.scanPending
+		p.scanMu.Unlock()
+		if items != nil {
+			resp["accounts"] = items
+			resp["pending_count"] = pending
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // ---------------------------------------------------------------------------
@@ -175,22 +333,32 @@ func (p *Panel) tasksRunQueue(w http.ResponseWriter, r *http.Request) {
 	if body.Concurrency > 4 {
 		body.Concurrency = 4
 	}
-	started, total, seq, msg := p.startGrowthQueue(body.Concurrency, body.Growth)
+	started, seq, msg := p.startGrowthQueue(body.Concurrency, body.Growth, taskhist.TriggerManual)
 	switch {
 	case seq == -1:
 		writeErr(w, http.StatusConflict, msg)
 	case !started:
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": false, "message": msg})
 	default:
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true, "total": total, "seq": seq})
+		// 扫描现在也在后台跑（见 startGrowthQueue），所以这里没有条目可回：
+		// 前端立刻开轮询，轮询里「running 但没有条目」会显示「正在扫描待办…」，
+		// 扫描完的那一 tick 把待办表画出来。
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "started": true, "seq": seq, "scanning": true,
+			"total": 0, "items": []queueItem{},
+		})
 	}
 }
 
 // startGrowthQueue 扫描全部账号待办并启动队列（HTTP「执行全部待办」与调度器
-// growth 时点共用核心）。返回 (started, total, seq, msg)：seq==-1 表示队列
-// 已在执行（冲突）；started=false 时 msg 为无可执行待办的说明。并发夹取
-// [1,4]；growth 开关同 HTTP 入参语义。
-func (p *Panel) startGrowthQueue(concurrency int, growth bool) (started bool, total int, seq int, msg string) {
+// growth 时点共用核心）。返回 (started, seq, msg)：seq==-1 表示队列已在执行
+// （冲突）；started=false 时 msg 为无可执行待办的说明。并发夹取 [1,4]；
+// growth 开关同 HTTP 入参语义。
+//
+// **扫描在后台 goroutine 里做**：扫描是「账号数 × 任务列表闸门间隔」（17 个
+// 账号约 10 秒），同步做的话「执行全部待办」按钮要卡在「启动中…」上十几秒。
+// 现在占位后立刻返回 seq，扫描完把条目填进队列状态，前端轮询自然接上。
+func (p *Panel) startGrowthQueue(concurrency int, growth bool, trigger string) (started bool, seq int, msg string) {
 	if concurrency < 1 {
 		concurrency = 1
 	}
@@ -201,15 +369,57 @@ func (p *Panel) startGrowthQueue(concurrency int, growth bool) (started bool, to
 	q.mu.Lock()
 	if q.running {
 		q.mu.Unlock()
-		return false, 0, -1, "队列正在执行中（可在任务中心查看进度）"
+		return false, -1, "队列正在执行中（可在任务中心查看进度）"
 	}
 	// 先占位：扫描（数秒级网络耗时）期间若并发再次触发，直接命中上面的 running
 	// 判拒，避免两个 goroutine 同时启动互相覆盖 q.items/q.seq。无待办时回滚。
 	q.running = true
 	q.startedAt = time.Now()
+	// seq 在"占位"这一刻就 +1、items 清空：扫描期间轮询拿到的是「新一轮已开始
+	// 但还没有条目」，前端据此显示「正在扫描待办…」——既不会把上一轮的残留
+	// 条目当成这一轮进度，也不会把刚扫描好的待办列表清成空状态。
+	q.seq++
+	seq = q.seq
+	q.items = nil
 	q.mu.Unlock()
 
-	// 扫描待办（复用扫描逻辑的拉取部分）。
+	go p.scanThenRunQueue(concurrency, growth, trigger)
+	return true, seq, ""
+}
+
+// scanThenRunQueue 后台扫描 + 启队列（startGrowthQueue 的 goroutine 主体）。
+func (p *Panel) scanThenRunQueue(concurrency int, growth bool, trigger string) {
+	q := p.queue()
+	accts := p.scanQueueAccounts(growth)
+
+	// 组装队列（账号分组，保持顺序）。
+	var items []queueItem
+	for _, one := range accts {
+		for _, t := range one.grow {
+			items = append(items, queueItem{UID: one.a.UID, Nickname: one.a.Nickname, Kind: "growth", Code: t.TaskCode, Credit: t.Credit, Energy: t.Energy, Status: "pending"})
+		}
+	}
+	if len(items) == 0 {
+		log.Printf("panel: 队列启动：无可执行待办（全部账号任务已完成）")
+		q.mu.Lock()
+		q.running = false
+		q.startedAt = time.Time{}
+		q.mu.Unlock()
+		return
+	}
+
+	q.mu.Lock()
+	q.items = items
+	q.conc = concurrency
+	q.mu.Unlock()
+
+	p.runQueueItems(accts, items, concurrency, trigger)
+	log.Printf("panel: 队列启动：%d 项（并发 %d，成长 %v）", len(items), concurrency, growth)
+}
+
+// scanQueueAccounts 队列前置扫描：每账号拉任务列表，筛出待办并按 autoActions
+// 顺序排好（有前置依赖的排在前面）。
+func (p *Panel) scanQueueAccounts(growth bool) []queueAccount {
 	states := p.cfg.Pool.List()
 
 	var accts []queueAccount
@@ -241,7 +451,7 @@ func (p *Panel) startGrowthQueue(concurrency int, growth bool) (started bool, to
 				return
 			}
 			if growth {
-				if tasks, err := p.growthTasksForScan(a); err == nil {
+				if tasks, err := p.growthTasksForScanFast(a); err == nil {
 					for _, t := range tasks {
 						if growthPending(t) {
 							one.grow = append(one.grow, t)
@@ -260,33 +470,7 @@ func (p *Panel) startGrowthQueue(concurrency int, growth bool) (started bool, to
 		}(a)
 	}
 	wg.Wait()
-
-	// 组装队列（账号分组，保持顺序）。
-	var items []queueItem
-	for _, one := range accts {
-		for _, t := range one.grow {
-			items = append(items, queueItem{UID: one.a.UID, Nickname: one.a.Nickname, Kind: "growth", Code: t.TaskCode, Credit: t.Credit, Energy: t.Energy, Status: "pending"})
-		}
-	}
-	if len(items) == 0 {
-		log.Printf("panel: 队列启动：无可执行待办（全部账号任务已完成）")
-		q.mu.Lock()
-		q.running = false
-		q.startedAt = time.Time{}
-		q.mu.Unlock()
-		return false, 0, 0, "全部账号没有待办任务"
-	}
-
-	q.mu.Lock()
-	q.items = items
-	q.conc = concurrency
-	q.seq++
-	seq = q.seq
-	q.mu.Unlock()
-
-	go p.runQueueItems(accts, items, concurrency)
-	log.Printf("panel: 队列启动：%d 项（并发 %d，成长 %v）", len(items), concurrency, growth)
-	return true, len(items), seq, ""
+	return accts
 }
 
 // RunGrowthQueueOnce 调度器 growth 时点回调（sch.SetGrowthHook 挂载）：与
@@ -294,15 +478,15 @@ func (p *Panel) startGrowthQueue(concurrency int, growth bool) (started bool, to
 // 每日零点解锁一环，此前只能手动扫描推进；此回调让链条每天自动走一环。
 // 异步执行（startGrowthQueue 启动 goroutine 即返），已在跑/无待办安全跳过。
 func (p *Panel) RunGrowthQueueOnce() {
-	started, total, _, _ := p.startGrowthQueue(1, true)
+	started, _, _ := p.startGrowthQueue(1, true, taskhist.TriggerSchedule)
 	if started {
-		log.Printf("panel: 定时成长任务队列已启动（%d 项）", total)
+		log.Printf("panel: 定时成长任务队列已启动（后台扫描中）")
 	}
 }
 
 // runQueueItems 队列执行主体：按账号分组，账号内串行（per-account 锁），
 // 账号间并发（信号量）。每项结果写回队列状态。
-func (p *Panel) runQueueItems(accts []queueAccount, items []queueItem, concurrency int) {
+func (p *Panel) runQueueItems(accts []queueAccount, items []queueItem, concurrency int, trigger string) {
 	q := p.queue()
 	defer func() {
 		q.mu.Lock()
@@ -347,8 +531,10 @@ func (p *Panel) runQueueItems(accts []queueAccount, items []queueItem, concurren
 				}
 				if err != nil {
 					p.queueMarkAt(i, "error", err.Error())
+					p.noteTaskHist(one.a, taskhist.TaskTask, trigger, taskhist.StatusFailed, code, err.Error())
 				} else {
 					p.queueMarkAt(i, "done", msg)
+					p.noteTaskHist(one.a, taskhist.TaskTask, trigger, growthNoteStatus(msg, nil), code, msg)
 				}
 				time.Sleep(reportGap) // 项间节流
 			}

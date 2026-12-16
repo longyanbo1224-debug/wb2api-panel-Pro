@@ -8,12 +8,14 @@ package scheduler
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"strings"
 	"time"
 
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/auth"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/logfmt"
+	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/taskhist"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/upstream"
 )
 
@@ -75,6 +77,9 @@ func (s *Scheduler) streakBonusAccount(a *auth.Auth) {
 		}
 		log.Printf("streak-bonus %s: ★ 兑换 %s 档（+%dc +%de 卡×%d 抽奖×%d）",
 			a.UID, tier.Tier, tier.Credit, tier.Energy, tier.Cards, tier.Chances)
+		s.noteHistory(a, taskhist.TaskTask, taskhist.TriggerSchedule, taskhist.StatusOK, nil,
+			fmt.Sprintf("连登 %s 档兑换 +%d 分 +%d 能（补签卡×%d 抽奖×%d）",
+				tier.Tier, tier.Credit, tier.Energy, tier.Cards, tier.Chances))
 	}
 	// 抽奖：按当前 chances 全抽完（兑换刚发的次数已在服务端累加）。
 	chances, err := s.cfg.Upstream.LotteryChances(a)
@@ -157,6 +162,8 @@ func (s *Scheduler) makeupBoundary(a *auth.Auth) {
 		used++
 		log.Printf("streak-bonus %s: ★ 已用补签卡补签 %s（连登 %d→%d 天）",
 			logfmt.Label(a.UID, a.Nickname), target, full.Streak.Days, full.Streak.Days+1)
+		s.noteHistory(a, taskhist.TaskCheckin, taskhist.TriggerSchedule, taskhist.StatusOK, nil,
+			fmt.Sprintf("用补签卡补签 %s（连登 %d→%d 天）", target, full.Streak.Days, full.Streak.Days+1))
 	}
 }
 

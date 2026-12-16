@@ -901,7 +901,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <span class="grow"></span>
           <span class="note" id="thNote"></span>
           <input id="thUid" placeholder="UID 筛选" style="width:120px">
-          <input id="thTask" placeholder="任务码筛选" style="width:120px">
+          <input id="thTask" placeholder="任务筛选（签到/每日活跃/猫猫旅行/成长任务/领奖清扫）" style="width:230px">
           <button class="xs" id="btnTaskHist">刷新</button>
         </header>
         <div class="tbl-wrap">
@@ -1178,6 +1178,16 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
                   <label class="fld"><span class="lb">每轮补签卡上限</span>
                     <input name="makeup_cards_per_round" type="number" min="0" placeholder="0">
                     <span class="hint">连登补签每轮最多消耗几张卡（0 = 不限，补齐断点）；默认 0</span></label>
+                </div>
+                <div class="cfg-card">
+                  <label class="fld"><span class="lb">任务列表节流（毫秒）</span>
+                    <input name="task_list_gap_ms" type="number" min="0" placeholder="600">
+                    <span class="hint">任务列表 GET 的全局最小间隔。「扫描待办」耗时 ≈ 账号数 × 本值；0 = 不节流，更快但更容易撞上游 429</span></label>
+                </div>
+                <div class="cfg-card">
+                  <label class="fld"><span class="lb">维护请求节拍（毫秒）</span>
+                    <input name="maintenance_gap_ms" type="number" min="0" placeholder="600">
+                    <span class="hint">签到 / 保活 / 刷新余额的账号间间隔。「刷新」那十几秒基本就是 账号数 × 本值；0 = 不等待</span></label>
                 </div>
               </div>
               <div class="hint" style="margin-top:10px">周期扫描全部账号，把「进度已达标但尚未领奖」的成长任务补领掉（不含自动动作的口令任务也能领），并顺带接受未接受的任务。只发 accept / claim 两条<b>幂等</b>请求，不跑任何对话或上报行为，开销可忽略。<br>用途：真实对话点亮的任务不在自动动作白名单里，成长队列与「一键完成」都不会去领它——积分因此卡在半路上不去（#174）。</div>

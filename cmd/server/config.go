@@ -15,6 +15,8 @@ import (
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/livecfg"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/pool"
 	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/prompt"
+	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/scheduler"
+	"github.com/longyanbo1224-debug/wb2api-panel-Pro/internal/upstream"
 )
 
 // Config 顶层配置。
@@ -122,6 +124,16 @@ type Config struct {
 		// MakeupCardsPerRound 每轮连登补签最多消耗几张补签卡（0 = 不限，可把断点补齐）。
 		// 负值启动报错；默认 0，对老配置零影响。
 		MakeupCardsPerRound int `json:"makeup_cards_per_round"`
+
+		// TaskListGapMs 任务列表 GET 的全局最小间隔（毫秒，默认 600，0 = 不节流）。
+		// 面板「扫描待办」的耗时下限 ≈ 账号数 × 本间隔：17 个账号各一记列表请求
+		// 时 600ms 约 10 秒，调到 250ms 约 4 秒；再小容易撞上游 IP 限流
+		// （429 会按退避序列重试，反而更慢）。负值启动报错。
+		TaskListGapMs int `json:"task_list_gap_ms"`
+		// MaintenanceGapMs 维护类批量请求（签到 / 保活 / 余额刷新）的账号间间隔
+		// （毫秒，默认 600，0 = 不等待）。「刷新」按钮那 12 秒基本就是 17 × 600ms。
+		// 负值启动报错。
+		MaintenanceGapMs int `json:"maintenance_gap_ms"`
 	} `json:"schedule"`
 
 	Global struct {
@@ -348,6 +360,11 @@ func Default() *Config {
 	c.Schedule.BalanceRefreshMinutes = 5
 	c.Schedule.TaskSweepEnabled = true
 	c.Schedule.TaskSweepMinutes = 15
+	// 批量请求的摊平节奏（毫秒）：默认 600 与原内置常量一致，行为不变。
+	// 「扫描待办」耗时下限 ≈ 账号数 × task_list_gap_ms，「刷新」≈ 账号数 ×
+	// maintenance_gap_ms；调小更快但更容易撞上游 IP 限流。
+	c.Schedule.TaskListGapMs = 600
+	c.Schedule.MaintenanceGapMs = 600
 	c.Upstream.TimeoutSeconds = 120
 	// HeaderTimeoutSeconds/IdleTimeoutSeconds 默认 0（未设置态），回落见 normalize()。
 	c.Upstream.HeaderTimeoutSeconds = 0
@@ -769,6 +786,15 @@ func (c *Config) normalize() error {
 	if c.Schedule.MakeupCardsPerRound < 0 {
 		return fmt.Errorf("schedule.makeup_cards_per_round 需为非负整数（当前 %d）", c.Schedule.MakeupCardsPerRound)
 	}
+	if c.Schedule.TaskListGapMs < 0 {
+		return fmt.Errorf("schedule.task_list_gap_ms 需为非负整数（当前 %d）", c.Schedule.TaskListGapMs)
+	}
+	if c.Schedule.MaintenanceGapMs < 0 {
+		return fmt.Errorf("schedule.maintenance_gap_ms 需为非负整数（当前 %d）", c.Schedule.MaintenanceGapMs)
+	}
+	// 把摊平节奏同步到实现层的包级常量（上游任务列表闸门 / 调度器维护间隔）。
+	upstream.SetTaskListMinGap(time.Duration(c.Schedule.TaskListGapMs) * time.Millisecond)
+	scheduler.SetMaintenanceAccountGap(time.Duration(c.Schedule.MaintenanceGapMs) * time.Millisecond)
 	if err := c.validateScheduleHours(); err != nil {
 		return err
 	}

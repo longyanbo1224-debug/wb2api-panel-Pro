@@ -38,6 +38,8 @@
     "task_sweep_enabled": true,
     "task_sweep_minutes": 15,
     "makeup_cards_per_round": 0,
+    "task_list_gap_ms": 600,
+    "maintenance_gap_ms": 600,
     "include_disabled_in_tasks": false
   },
   "global": {

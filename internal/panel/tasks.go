@@ -33,24 +33,12 @@ func (p *Panel) accountTasks(w http.ResponseWriter, r *http.Request) {
 	if a == nil {
 		return
 	}
-	tasks, err := p.cfg.Upstream.ListTasks(a)
+	// 默认口径 ∪ 小程序口径合并（school_season / Sequential_Tasks_1 等仅在 mp 头
+	// 列表下发，Buddy_APP_Click 等仅在默认口径下发——口径互不包含，见 growthTasksAll）。
+	tasks, err := p.growthTasksAll(a)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "list tasks: "+err.Error())
 		return
-	}
-	// 合并小程序口径任务（school_season / Sequential_Tasks_1 等仅在 mp 头列表下发）。
-	// mp 列表是默认口径的超集（实测含常规任务），按 task_code 去重；失败静默。
-	if mpTasks, mpErr := p.cfg.Upstream.ListTasksMP(a); mpErr == nil {
-		seen := map[string]bool{}
-		for _, t := range tasks {
-			seen[t.TaskCode] = true
-		}
-		for _, t := range mpTasks {
-			if !seen[t.TaskCode] {
-				tasks = append(tasks, t)
-				seen[t.TaskCode] = true
-			}
-		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tasks": tasks})
 }
