@@ -3,6 +3,7 @@
 // 资源经 go:embed 打进二进制（随服务部署，无外部构建步骤）：
 //   - index.html  页面骨架
 //   - app.js      全部前端逻辑（独立文件而非内联，为了启用无需 unsafe-inline 的严格 CSP）
+//   - theme.css   桌面端整体视觉改版层（本仓库自有，上游不维护 → 同步上游不冲突）
 //   - mobile.css  手机端（≤760px）适配样式（本仓库自有，上游不维护 → 同步上游不冲突）
 //   - mobile.js   手机端联动逻辑（抽屉开合、宽表卡片化字段名），须在 app.js 之后加载
 //
@@ -23,6 +24,9 @@ var appJS []byte
 
 //go:embed mobile.css
 var mobileCSS []byte
+
+//go:embed theme.css
+var themeCSS []byte
 
 //go:embed mobile.js
 var mobileJS []byte
@@ -80,6 +84,17 @@ func (p *Panel) mobileStyle(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(mobileCSS)
+}
+
+// themeStyle 输出桌面端视觉改版样式（同源样式表，CSP style-src 'self' 加载）。
+// 单独成文而非写进 index.html：上游频繁改 index.html，独立文件可避免同步上游时反复冲突。
+// 必须排在 mobile.css 之前（见 index.html 的 link 顺序）：手机端规则要能覆盖桌面规则。
+func (p *Panel) themeStyle(w http.ResponseWriter, r *http.Request) {
+	setSecurityHeaders(w)
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(themeCSS)
 }
 
 // mobileScript 输出手机端联动逻辑（同源脚本，须在 app.js 之后加载）。

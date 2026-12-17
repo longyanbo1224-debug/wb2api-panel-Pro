@@ -1,0 +1,300 @@
+/* theme.css — 桌面端整体视觉改版层（本仓库自有文件）。
+ *
+ * 定位与 mobile.css 相同：独立成文、排在主 <style> 之后加载，靠层叠顺序覆盖基础规则，
+ * 不改动 index.html 里的上游样式块 —— 以后同步上游时冲突面积最小。
+ *
+ * 与 mobile.css 的分工：
+ *   - 本文件只做「观感」：色板、圆角、阴影、按钮/卡片/表格/导航的质感。
+ *   - mobile.css 负责 ≤760px 的「布局」适配，它必须排在本文件之后，
+ *     所以手机端规则始终压得住这里的桌面规则。
+ *
+ * 约束：只改视觉，不动任何 grid-template / display / position / 尺寸链，
+ * 避免把已经调好的排版（表头吸顶、列宽技巧、卡片栅格）弄坏。
+ */
+
+/* ══ 1. 设计令牌：换成偏蓝的深石墨色板 + 更亮的靛蓝强调 ══════════════════
+   原色板是纯中性灰（#0c0e14 / #14171f），冷感不足、层次偏平。
+   新色板把灰阶往蓝偏 4~6 度，底色与表层拉开更明确的层级；
+   强调色提亮并加一点紫调（#6d8bff），在深底上更醒目但不刺眼。
+   语义色统一提饱和度，保证状态一眼可辨。 */
+:root {
+  /* 底色分层：bg（最底）→ surface（卡片）→ surface-2（卡内区块）→ raise（浮层） */
+  --bg: #0a0d16;
+  --surface: #121724;
+  --surface-2: #182032;
+  --raise: #1e2740;
+  /* 描边：line 用于卡片外框，line-soft 用于行分隔（更淡，不抢视线） */
+  --line: #26304a;
+  --line-soft: #1d2538;
+  /* 文字三级：ink 主文 / ink-2 次要 / ink-3 弱化（标签、注脚） */
+  --ink: #eaeefb;
+  --ink-2: #aab4cf;
+  --ink-3: #6f7b9b;
+  /* 强调色：唯一的主色，只用于可交互元素与「当前选中」 */
+  --accent: #6d8bff;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(109, 139, 255, .15);
+  --accent-glow: rgba(109, 139, 255, .32);
+  /* 语义色 */
+  --ok: #34d399; --ok-soft: rgba(52, 211, 153, .14);
+  --warn: #fbbf24; --warn-soft: rgba(251, 191, 36, .14);
+  --bad: #f87171; --bad-soft: rgba(248, 113, 113, .14);
+  /* 阴影：两层叠加 —— 贴边一层交代边界，扩散一层交代悬浮关系 */
+  --shadow: 0 1px 2px rgba(0, 0, 0, .45), 0 12px 32px -16px rgba(0, 0, 0, .6);
+  /* 圆角刻度：统一三档，卡片/按钮/标签各取一档，避免各写各的 */
+  --r-card: 14px;
+  --r-ctl: 9px;
+  --r-chip: 999px;
+}
+
+[data-theme="light"] {
+  --bg: #f2f4fa;
+  --surface: #ffffff;
+  --surface-2: #f7f9fd;
+  --raise: #ffffff;
+  --line: #dfe4f0;
+  --line-soft: #ebeef6;
+  --ink: #111627;
+  --ink-2: #4a5470;
+  --ink-3: #8791ab;
+  --accent: #3f63e8;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(63, 99, 232, .10);
+  --accent-glow: rgba(63, 99, 232, .26);
+  --ok: #0a9d6b; --ok-soft: rgba(10, 157, 107, .11);
+  --warn: #b37309; --warn-soft: rgba(179, 115, 9, .12);
+  --bad: #d43d3d; --bad-soft: rgba(212, 61, 61, .10);
+  --shadow: 0 1px 2px rgba(16, 24, 48, .06), 0 12px 32px -18px rgba(16, 24, 48, .18);
+}
+
+/* ══ 2. 页面底：加一层极淡的顶部光晕，打破整屏同色 ════════════════════════
+   光晕固定在视口顶部（不随滚动移动），透明度很低，只在深色下明显。
+   浅色下把光晕换成更弱的冷调，避免白底发灰。 */
+body {
+  background:
+    radial-gradient(1200px 420px at 22% -120px, var(--accent-soft), transparent 70%),
+    var(--bg);
+  background-attachment: fixed;
+}
+[data-theme="light"] body {
+  background:
+    radial-gradient(1200px 420px at 22% -120px, rgba(63, 99, 232, .06), transparent 70%),
+    var(--bg);
+  background-attachment: fixed;
+}
+
+/* 滚动条：细、无槽色，hover 才显形（深色下默认滚动条很抢眼） */
+* { scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+*::-webkit-scrollbar { width: 10px; height: 10px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb {
+  background: var(--line); border-radius: 999px;
+  border: 3px solid transparent; background-clip: content-box;
+}
+*::-webkit-scrollbar-thumb:hover { background: var(--ink-3); background-clip: content-box; }
+
+/* 选中态与焦点环：焦点环用强调色的光晕，而不是单线，键盘操作更好定位 */
+::selection { background: var(--accent-soft); color: var(--ink); }
+:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent);
+  border-radius: var(--r-ctl);
+}
+
+/* ══ 3. 壳层：侧栏与顶栏 ═════════════════════════════════════════════════ */
+.nav { background: color-mix(in srgb, var(--surface) 82%, transparent); }
+.brand { padding: 22px 18px 18px; }
+.brand .name {
+  font-size: 15.5px; font-weight: 680; letter-spacing: -.015em;
+  display: flex; align-items: center; gap: 8px;
+}
+/* 品牌名前加一枚圆点作为标识，避免纯文字显得空 */
+.brand .name::before {
+  content: ''; width: 8px; height: 8px; border-radius: 50%; flex: none;
+  background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.brand .sub { margin-top: 5px; letter-spacing: .02em; }
+
+/* 导航项：选中态改为「药丸底 + 左侧强调条」，比单纯换色更明确 */
+.nav a {
+  position: relative; border-radius: var(--r-ctl);
+  padding: 9px 12px; margin-bottom: 3px;
+  font-size: 13.5px; transition: background .14s, color .14s;
+}
+.nav a:hover { background: var(--surface-2); }
+.nav a.on {
+  background: var(--accent-soft); color: var(--accent); font-weight: 600;
+}
+.nav a.on::before {
+  content: ''; position: absolute; left: -8px; top: 7px; bottom: 7px;
+  width: 3px; border-radius: 0 3px 3px 0; background: var(--accent);
+}
+.nav a svg { transition: opacity .14s; }
+.nav a:hover svg, .nav a.on svg { opacity: 1; }
+.nav .sig { background: color-mix(in srgb, var(--surface-2) 60%, transparent); }
+
+/* 顶栏：半透明 + 背景模糊，滚动时内容从下面穿过而不糊成一片 */
+.topbar {
+  background: color-mix(in srgb, var(--surface) 78%, transparent);
+  backdrop-filter: saturate(150%) blur(10px);
+  -webkit-backdrop-filter: saturate(150%) blur(10px);
+  border-bottom-color: var(--line-soft);
+  padding: 13px 26px;
+}
+.topbar h2 { font-size: 16px; font-weight: 660; letter-spacing: -.015em; }
+.view { padding: 24px 26px 64px; }
+
+/* ══ 4. 控件 ═══════════════════════════════════════════════════════════ */
+button {
+  border-radius: var(--r-ctl); padding: 8px 14px;
+  background: var(--surface-2);
+  transition: border-color .14s, background .14s, box-shadow .14s, transform .08s;
+}
+button:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface-2));
+}
+button:active:not(:disabled) { transform: translateY(1px); }
+/* 主按钮：加一层向下的光晕，按钮在深底上有「浮起」感 */
+button.primary {
+  background: linear-gradient(180deg,
+    color-mix(in srgb, var(--accent) 88%, #fff) 0%, var(--accent) 100%);
+  border-color: transparent; font-weight: 600;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, .18) inset, 0 6px 18px -8px var(--accent-glow);
+}
+button.primary:hover:not(:disabled) {
+  background: linear-gradient(180deg,
+    color-mix(in srgb, var(--accent) 80%, #fff) 0%, var(--accent) 100%);
+  filter: none;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, .22) inset, 0 8px 22px -8px var(--accent-glow);
+}
+button.ghost { background: transparent; }
+button.ghost:hover:not(:disabled) { background: var(--accent-soft); }
+button.danger { color: var(--bad); }
+button.danger:hover:not(:disabled) {
+  border-color: var(--bad); background: var(--bad-soft);
+}
+button.xs, select.xs { border-radius: 7px; }
+
+input, select {
+  border-radius: var(--r-ctl); padding: 8px 12px;
+  transition: border-color .14s, box-shadow .14s;
+}
+input:hover:not(:disabled), select:hover:not(:disabled) { border-color: var(--ink-3); }
+input:focus, select:focus {
+  outline: none; border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+input.invalid:focus { box-shadow: 0 0 0 3px var(--bad-soft); }
+input::placeholder { color: var(--ink-3); opacity: .8; }
+
+/* ══ 5. 统计条：改成七张独立卡片（原来是连体表格）════════════════════════
+   连体格子靠边框分隔，纵向读数时视线会被竖线打断；
+   拆成卡片后每张有独立边界与留白，数字更突出。 */
+.stats {
+  border: none; background: none; box-shadow: none; overflow: visible;
+  gap: 10px; margin-bottom: 22px;
+}
+.stat {
+  background: var(--surface); border: 1px solid var(--line-soft);
+  border-radius: var(--r-card); padding: 14px 16px;
+  box-shadow: var(--shadow);
+  transition: border-color .16s, transform .16s;
+}
+.stat:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); transform: translateY(-1px); }
+/* 统计卡顶部一条 2px 的语义色线：不用整块染数字，保持克制 */
+.stat { position: relative; overflow: hidden; }
+.stat::before {
+  content: ''; position: absolute; left: 0; right: 0; top: 0; height: 2px;
+  background: var(--ink-3); opacity: .5;
+}
+.stat.good::before { background: var(--ok); opacity: 1; }
+.stat.warn::before { background: var(--warn); opacity: 1; }
+.stat.bad::before { background: var(--bad); opacity: 1; }
+.stat .v { font-size: 27px; font-weight: 650; letter-spacing: -.03em; margin-top: 2px; }
+.stat .k { margin-top: 6px; font-size: 11.5px; letter-spacing: .01em; }
+.stat.good .v { color: var(--ink); } .stat.warn .v { color: var(--ink); } .stat.bad .v { color: var(--ink); }
+.stat.good .k { color: var(--ok); } .stat.warn .k { color: var(--warn); } .stat.bad .k { color: var(--bad); }
+
+/* ══ 6. 面板块 ═════════════════════════════════════════════════════════ */
+.box {
+  border-radius: var(--r-card); border-color: var(--line-soft);
+  box-shadow: var(--shadow);
+}
+.box > header {
+  padding: 13px 18px; border-bottom-color: var(--line-soft);
+  background: color-mix(in srgb, var(--surface-2) 45%, transparent);
+}
+.box > header h3 { font-size: 13.5px; font-weight: 640; letter-spacing: -.005em; }
+.box .pad { padding: 18px; }
+.box { transition: border-color .18s; }
+
+/* ══ 7. 表格：表头更轻、行悬浮更明显、数字列对齐 ═════════════════════════ */
+.acc { font-size: 13px; }
+.acc th {
+  font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase;
+  color: var(--ink-3); padding: 10px 12px;
+  border-bottom-color: var(--line-soft);
+  background: color-mix(in srgb, var(--surface-2) 35%, transparent);
+}
+.acc td { padding: 12px; border-bottom-color: var(--line-soft); }
+.acc tbody tr { transition: background .12s; }
+.acc tbody tr:hover { background: color-mix(in srgb, var(--accent) 6%, var(--surface-2)); }
+/* 健康色条加粗到 3px 并贴边，圆角收掉，行悬浮时不跟着抖 */
+.acc .mark i { width: 3px; border-radius: 0 2px 2px 0; }
+.who .nm { font-weight: 600; }
+
+/* 标签：统一为药丸 + 描边，语义色只染文字与底，不用实心 */
+.tag {
+  border-radius: var(--r-chip); padding: 2px 10px; font-weight: 550;
+  border: 1px solid transparent;
+}
+.tag.ok { border-color: color-mix(in srgb, var(--ok) 28%, transparent); }
+.tag.warn { border-color: color-mix(in srgb, var(--warn) 28%, transparent); }
+.tag.bad { border-color: color-mix(in srgb, var(--bad) 28%, transparent); }
+
+/* ══ 8. 进度与条形 ═════════════════════════════════════════════════════ */
+.bar { height: 4px; border-radius: 3px; background: var(--line-soft); }
+.bar i { border-radius: 3px; background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 70%, var(--ok))); }
+.qprog .qbar { height: 6px; border-radius: 4px; background: var(--line-soft); }
+.qprog .qbar i {
+  border-radius: 4px;
+  background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 60%, #fff));
+}
+.exp-burn { height: 4px; border-radius: 3px; background: var(--line-soft); }
+
+/* ══ 9. 弹层与提示 ═════════════════════════════════════════════════════ */
+.veil { background: rgba(5, 8, 16, .68); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); }
+.dlg {
+  border-radius: 16px; border-color: var(--line);
+  box-shadow: 0 32px 80px -28px rgba(0, 0, 0, .75), 0 0 0 1px rgba(255, 255, 255, .03);
+}
+.dlg header { padding: 18px 22px 14px; }
+.dlg header h3 { font-size: 15.5px; font-weight: 650; }
+.dlg .body { padding: 20px 22px; }
+.dlg footer { padding: 14px 22px; background: color-mix(in srgb, var(--surface-2) 40%, transparent); }
+
+.tst {
+  border-radius: 10px; padding: 11px 16px;
+  box-shadow: 0 14px 34px -14px rgba(0, 0, 0, .6);
+  animation: tstIn .22s cubic-bezier(.16, 1, .3, 1);
+}
+@keyframes tstIn { from { opacity: 0; transform: translateY(8px) scale(.98); } }
+@media (prefers-reduced-motion: reduce) { .tst { animation: none; } }
+
+/* ══ 10. 配置页卡片 ════════════════════════════════════════════════════ */
+#view-config .cfg-card {
+  border-radius: 11px; background: var(--surface-2);
+  transition: border-color .14s, background .14s;
+}
+#view-config .cfg-card:hover { border-color: color-mix(in srgb, var(--accent) 40%, var(--line-soft)); }
+#view-config .sec > h4 { letter-spacing: .08em; text-transform: uppercase; font-size: 11px; }
+
+/* ══ 11. KPI 卡（用量页）═══════════════════════════════════════════════ */
+.kpi { border-radius: 12px; background: var(--surface-2); border-color: var(--line-soft); }
+.kpi .v { font-weight: 650; letter-spacing: -.03em; }
+
+/* ══ 12. 空状态与日志 ══════════════════════════════════════════════════ */
+.empty { padding: 48px 20px; }
+.tc-empty { padding: 48px 16px; }
+#logBox { background: color-mix(in srgb, var(--bg) 55%, transparent); border-radius: 0 0 var(--r-card) var(--r-card); }
