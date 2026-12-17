@@ -665,6 +665,9 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
   .exp-main b { font-family: var(--mono); font-variant-numeric: tabular-nums; }
   .exp-main .note { margin-top: 2px; font-size: 11px; color: var(--ink-3); }
   .exp-main.err { color: var(--bad); }
+  /* 到期前可消耗进度：填充部分 = 按当前日均节奏到期前能用掉的比例。 */
+  .exp-burn { height: 4px; margin-top: 5px; border-radius: 2px; background: var(--line-soft); overflow: hidden; }
+  .exp-burn i { display: block; height: 100%; border-radius: 2px; }
 
   /* ── 账号备注（本机 localStorage，不写服务器）─────────────────────────
      有备注时备注当主标识，原昵称 / uid8 以 .rm-ghost 浅色跟随。账号池、用量明细、

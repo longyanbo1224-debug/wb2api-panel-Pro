@@ -2945,11 +2945,14 @@ function qrowHTML(it) {
   const reward = [it.credit ? '+' + it.credit + ' 分' : '', it.energy ? '+' + it.energy + ' 能' : ''].filter(Boolean).join(' ');
   const dotCls = it.status === 'scan' ? 'wait' : it.status === 'running' ? 'run' : it.status === 'error' ? 'err' : it.status === 'skipped' ? 'skip' : it.status === 'done' ? 'done' : 'wait';
   const stWord = it.status === 'scan' ? '待执行' : (ST_WORDS[it.status] || it.status);
+  // 排队中的条目标出位次：「排队 #3」比「排队」有用得多——账号内串行，位次就是
+  // 还要等几项。已结束/执行中的条目不标（位次已无意义）。
+  const posTag = it.status === 'pending' && it.pos > 1 ? ' #' + it.pos : '';
   return '<div class="qrow" title="' + esc(it.message || '') + '">' +
     '<span class="code">' + esc(it.code) + '</span>' +
     '<span class="name"><span class="t">' + esc(title) + '</span>' + (isSchool ? '<span class="tag mute">开学季</span>' : '') + (reward ? '<span class="tag ok">' + esc(reward) + '</span>' : '') + '</span>' +
     '<span class="prog">' + esc(it.prog || '') + '</span>' +
-    '<span class="st"><span class="qdot ' + dotCls + '"></span>' + stWord + '</span>' +
+    '<span class="st"><span class="qdot ' + dotCls + '"></span>' + stWord + posTag + '</span>' +
     '<span class="msg">' + esc(it.message || '') + '</span>' +
     '</div>';
 }
@@ -3000,21 +3003,34 @@ function renderQueue(groups, progress, emptyTitle, emptyDesc) {
 function updateProgress(q) {
   if (!q || !q.items) { $('qProg').hidden = true; return; }
   const total = q.items.length;
-  const done = q.items.filter(it => it.status === 'done' || it.status === 'error' || it.status === 'skipped').length;
+  const fin = it => it.status === 'done' || it.status === 'error' || it.status === 'skipped';
+  const done = q.items.filter(fin).length;
+  // 排队位次：还在排队的条目里排第几。并发 1~4 时「正在执行」和「排队」是两回事，
+  // 只看进度条看不出自己这一项还要等多久。
+  const waiting = q.items.filter(it => it.status === 'pending').length;
+  const running = q.items.filter(it => it.status === 'running').length;
   $('qProg').hidden = false;
   $('qBarFill').style.width = (total ? Math.round(done / total * 100) : 0) + '%';
-  $('qProgText').textContent = (q.running ? '执行中 ' : '已结束 ') + done + ' / ' + total;
+  let txt = (q.running ? '执行中 ' : '已结束 ') + done + ' / ' + total;
+  if (q.running && waiting) txt += ' · 排队 ' + waiting + ' 项' + (running ? '，执行中 ' + running + ' 项' : '');
+  $('qProgText').textContent = txt;
 }
 // 队列状态 → 分组（执行时轮询）
 function groupsFromQueue(items) {
   const by = new Map();
+  // 排队位次：同一账号内按出现顺序编号（第 1 项就是最先执行的）。账号内串行，
+  // 所以「账号内第几项」直接对应「还要等几项」；账号间并发由并发数决定。
+  const seen = new Map();
   for (const it of items) {
     if (!by.has(it.uid)) by.set(it.uid, { uid: it.uid, nick: it.nickname, rows: [] });
+    const pos = (seen.get(it.uid) || 0) + 1;
+    seen.set(it.uid, pos);
     by.get(it.uid).rows.push({
       kind: it.kind, code: it.code,
       prog: it.kind === 'school' ? '—' : '',
       credit: it.credit, energy: it.energy,
       status: it.status, message: it.message,
+      pos,
     });
   }
   return Array.from(by.values());
@@ -4334,11 +4350,19 @@ function renderExpirySnapshot(d) {
     const daily = Math.ceil(remain / Math.max(1, days));
     const cls = days <= 3 ? 'var(--bad)' : days <= 7 ? 'var(--warn)' : 'var(--ok)';
     const dayWord = days === 0 ? '今天到期' : days === 1 ? '明天到期' : days + ' 天后到期';
+    // 消耗进度条：把「还剩多少 / 到期前每天要耗多少」变成看得见的进度。分母是
+    // 「按当前日均节奏，到期前还能用掉多少」——超出即浪费，条形变红提醒加速。
+    const usable = Math.max(1, days) * daily;
+    const wastePct = remain > 0 ? Math.max(0, Math.min(100, Math.round((1 - usable / remain) * 100))) : 0;
+    const burn = remain > 0
+      ? '<div class="exp-burn" role="img" aria-label="到期前可消耗进度">' +
+        '<i style="width:' + (100 - wastePct) + '%;background:' + cls + '"></i></div>'
+      : '';
     return '<div class="exp-row"><span class="exp-dot" style="background:' + cls + '"></span>' +
       '<span class="exp-nm">' + nm + '</span>' +
       '<span class="exp-main">最近到期 <b>' + esc(when) + '</b>（' + dayWord +
       '）· 该批 <b>' + fmtTok(remain) + '</b> 积分 · 到期前日均需耗 ≥<b>' +
-      fmtTok(daily) + '</b>' +
+      fmtTok(daily) + '</b>' + burn +
       '<div class="note">仅最早一批，点「检查」看全部到期批次</div>' +
       '</span></div>';
   }).join('');

@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"sync"
@@ -33,6 +34,40 @@ import (
 // 是幂等只读操作，退避后重试安全；写操作（accept/claim）不做自动重试。
 // 测试可将本变量置 nil 或调小延迟。
 var taskListRetryDelays = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second}
+
+// taskListRetryJitter 退避时长上叠加的抖动比例（±25%）。上游限流按「单位时间请求
+// 密度」判罚，多账号同时撞 429 时若都按固定 2s/5s/10s 齐步重试，会在同一时刻
+// 再次聚团触发下一轮限流；抖动把重试时刻打散。取值与 server/backoff.go 的
+// jitterFraction 同口径（该包不反向依赖，故在此另起一份）。
+const taskListRetryJitter = 0.25
+
+// taskListRetryAfterCap 上游明示 Retry-After 时本接口愿意等的上限。列表查询只是
+// 刷新待办视图，等太久不如让调用方直接失败、下次扫描再看；超限则截断。
+const taskListRetryAfterCap = 30 * time.Second
+
+// taskListRetryWait 计算第 attempt 次重试前应等待多久：
+//   - 上游明示了 Retry-After（ue.RetryAfter>0）→ 按它等，截断到 taskListRetryAfterCap；
+//   - 否则按 taskListRetryDelays[attempt]，并施加 ±25% 抖动。
+func taskListRetryWait(attempt int, err error) time.Duration {
+	var ue *Error
+	if errors.As(err, &ue) && ue.RetryAfter > 0 {
+		d := ue.RetryAfter
+		if d > taskListRetryAfterCap {
+			d = taskListRetryAfterCap
+		}
+		return d
+	}
+	d := taskListRetryDelays[attempt]
+	if d <= 0 {
+		return 0
+	}
+	f := 1 + (rand.Float64()*2-1)*taskListRetryJitter
+	out := time.Duration(float64(d) * f)
+	if out < 0 {
+		return 0
+	}
+	return out
+}
 
 // taskListMinGap 任务列表 GET 的全局最小间隔（同一进程共享）：多账号并发扫描 /
 // 清扫 / 定时补领时把请求摊平，避免瞬时打满上游 IP 限流。0 表示关闭节流（测试用）。
@@ -80,7 +115,8 @@ func isSoftRateError(err error) bool {
 }
 
 // listTasksWithRetry 拉取任务列表（mp=true 带小程序口径头）：每次请求前过全局
-// 节流闸门，撞 429 按 taskListRetryDelays 退避重试；其它错误直接返回。
+// 节流闸门，撞 429 按 taskListRetryWait（上游 Retry-After 优先，否则退避序列+抖动）
+// 重试；其它错误直接返回。
 func (c *Client) listTasksWithRetry(a *auth.Auth, mp bool) ([]Task, error) {
 	for attempt := 0; ; attempt++ {
 		taskListPace()
@@ -99,7 +135,7 @@ func (c *Client) listTasksWithRetry(a *auth.Auth, mp bool) ([]Task, error) {
 		if attempt >= len(taskListRetryDelays) || !isSoftRateError(err) {
 			return nil, err
 		}
-		time.Sleep(taskListRetryDelays[attempt])
+		time.Sleep(taskListRetryWait(attempt, err))
 	}
 }
 

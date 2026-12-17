@@ -635,8 +635,15 @@ func (p *Panel) runGrowthQueued(a *auth.Auth, code string) (string, error) {
 		} else {
 			credit, energy, cerr = p.cfg.Upstream.ClaimReward(a, code)
 		}
-		if cerr == nil && (credit > 0 || energy > 0) {
+		switch {
+		case cerr != nil:
+			// 领奖失败必须说出来：此前 cerr 被静默丢弃，界面显示「完成」但积分没到账，
+			// 用户只能等下一轮清扫才发现。宁可这一项标成失败，也不要报成功。
+			return msg + "；达标但领奖失败：" + cerr.Error(), fmt.Errorf("领奖失败: %w", cerr)
+		case credit > 0 || energy > 0:
 			msg += fmt.Sprintf("；自动领奖 +%d 分 +%d 能", credit, energy)
+		default:
+			msg += "；奖励此前已领取"
 		}
 	}
 	if after != nil {

@@ -19,12 +19,12 @@ android {
         // 版本号的唯一来源是 cmd/server/main.go 的 appVersion（不带 -panel 后缀）。
         // build-android.ps1 会读出来并通过 -PappVersion=... 注入，所以桌面端与手机端
         // 永远不会漂移；直接在 Android Studio 里构建时用下面的兜底值，发版时同步改它。
-        def appVer = (findProperty('appVersion') ?: '1.16.3').toString()
+        def appVer = (findProperty('appVersion') ?: '1.16.2').toString()
         versionName appVer
         // versionCode 必须是「每次发版严格递增」的整数——Android 只认它判断升级。
         // 之前写死 1，导致每次打出来的包 versionCode 都一样：系统认为「不是新版本」，
         // 点击安装包时解析成「打开已安装应用」而不是走升级安装流程。
-        // 这里从 versionName 推导：major*10000 + minor*100 + patch（1.16.3 → 11603）。
+        // 这里从 versionName 推导：major*10000 + minor*100 + patch（1.16.2 → 11602）。
         // 预发布后缀（-panel / -rc.1 等）被忽略；同一版本号永远得到同一个 versionCode，
         // 重复发版不会产生「降级包」。
         def vm = (appVer =~ /^(\d+)\.(\d+)\.(\d+)/)

@@ -1041,7 +1041,15 @@ func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
 	}
 	if resp.StatusCode >= 400 {
 		kind := Classify(resp.StatusCode, string(raw))
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		// Retry-After 头随信封流动：上游比本地更清楚限流窗口还剩多久。handler 侧
+		// applyErrorPolicy 与 tasks.go 的列表重试都优先采用它（缺失才回落本地计算）。
+		// 此前后只有 chat_stream 路径解析该头，growth/任务类接口撞 429 时一律按本地
+		// 基数冷却——上游明明说「1 秒后再来」，本地却罚了几百秒。
+		if d, ok := ParseRetryAfter(resp.Header); ok {
+			ue.RetryAfter = d
+		}
+		return nil, ue
 	}
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
@@ -1052,7 +1060,12 @@ func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
 		if kind == ErrNone {
 			kind = ErrClient
 		}
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160))}
+		ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160))}
+		// 业务信封报错（HTTP 200 + code!=0）同样可能带 Retry-After 头，一并解析。
+		if d, ok := ParseRetryAfter(resp.Header); ok {
+			ue.RetryAfter = d
+		}
+		return nil, ue
 	}
 	return env.Data, nil
 }

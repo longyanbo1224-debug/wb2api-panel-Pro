@@ -115,3 +115,75 @@ func TestListTasksRetriesSoftRate(t *testing.T) {
 		t.Errorf("calls = %d, want 2（首次 429 + 重试一次）", got)
 	}
 }
+
+// TestTaskListRetryWaitHonorsRetryAfter 上游明示 Retry-After 时按它等，而不是用
+// 本地退避序列——上游比本地更清楚窗口还剩多久。
+func TestTaskListRetryWaitHonorsRetryAfter(t *testing.T) {
+	old := taskListRetryDelays
+	taskListRetryDelays = []time.Duration{10 * time.Second}
+	t.Cleanup(func() { taskListRetryDelays = old })
+
+	err := &Error{Kind: ErrSoftRate, Status: 429, Msg: "rate limit", RetryAfter: 3 * time.Second}
+	if got := taskListRetryWait(0, err); got != 3*time.Second {
+		t.Errorf("RetryAfter=3s → wait=%v, want 3s", got)
+	}
+	// 超上限截断：列表查询只是刷新视图，不值得替上游等几分钟。
+	big := &Error{Kind: ErrSoftRate, Status: 429, Msg: "rate limit", RetryAfter: 5 * time.Minute}
+	if got := taskListRetryWait(0, big); got != taskListRetryAfterCap {
+		t.Errorf("RetryAfter=5m → wait=%v, want %v（截断）", got, taskListRetryAfterCap)
+	}
+}
+
+// TestTaskListRetryWaitJittersLocalBackoff 无 Retry-After 时走本地退避序列，且必须
+// 带抖动：多账号齐步重试会在同一时刻再次聚团触发下一轮限流。
+func TestTaskListRetryWaitJittersLocalBackoff(t *testing.T) {
+	old := taskListRetryDelays
+	taskListRetryDelays = []time.Duration{2 * time.Second}
+	t.Cleanup(func() { taskListRetryDelays = old })
+
+	plain := &Error{Kind: ErrSoftRate, Status: 429, Msg: "rate limit"}
+	lo, hi := 2*time.Second*3/4, 2*time.Second*5/4
+	distinct := make(map[time.Duration]bool)
+	for i := 0; i < 200; i++ {
+		d := taskListRetryWait(0, plain)
+		if d < lo || d > hi {
+			t.Fatalf("wait=%v 超出 [%v,%v]（±25%% 抖动区间）", d, lo, hi)
+		}
+		distinct[d] = true
+	}
+	if len(distinct) < 10 {
+		t.Errorf("200 次采样只有 %d 个不同取值，抖动疑似未生效", len(distinct))
+	}
+}
+
+// TestListTasksHonorsRetryAfterHeader 端到端：上游 429 带 Retry-After 头时，第二记
+// 请求必须落在该时刻之后——这正是「上游明示优先」要保证的行为。
+func TestListTasksHonorsRetryAfterHeader(t *testing.T) {
+	oldDelays, oldGap := taskListRetryDelays, taskListMinGap
+	taskListRetryDelays = []time.Duration{time.Hour} // 本地退避设成 1h，确保不会被它救场
+	taskListMinGap = 0
+	t.Cleanup(func() { taskListRetryDelays, taskListMinGap = oldDelays, oldGap })
+
+	var calls int32
+	var secondAt time.Time
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.Write([]byte(`{"error_msg":"Too Many Requests"}`))
+			return
+		}
+		secondAt = time.Now()
+		w.Write([]byte(`{"code":0,"msg":"OK","data":{"tasks":[{"task_code":"chat_5"}]}}`))
+	}))
+	defer srv.Close()
+	c := &Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, WebBaseCN: srv.URL}
+
+	start := time.Now()
+	if _, err := c.ListTasks(&auth.Auth{AccessToken: "at", UID: "u1"}); err != nil {
+		t.Fatalf("ListTasks: %v", err)
+	}
+	if elapsed := secondAt.Sub(start); elapsed < 900*time.Millisecond {
+		t.Errorf("第二记请求在 %v 后发出，应至少等到 Retry-After=1s", elapsed)
+	}
+}
