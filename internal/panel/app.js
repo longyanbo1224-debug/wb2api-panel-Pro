@@ -1152,7 +1152,7 @@ async function loadLogs() {
       api('logs'),
       api('request_metrics').catch(() => ({})),
       api('request_logs?' + rq.toString()).catch(() => ({ entries: [] })),
-      api('credit_history?limit=' + creditLimitValue()).catch(() => null),
+      api('credit_history?' + creditQuery()).catch(() => null),
     ]);
     // 归档开启时以归档为准——「区间内没有记录」是一个真实结果，不能回落成内存里
     // 的最近 100 条（那会把筛选条件之外、时间范围之外的请求显示出来）。
@@ -1360,9 +1360,40 @@ function creditLimitValue() {
   const n = el ? Number(el.value) : 100;
   return n === 300 || n === 1000 ? n : 100;
 }
+/* creditUidValue 当前选中的账号 uid（空串 = 全部账号）。
+   选择保存在变量里而不是每次读 DOM：账号下拉要在没有 select 元素的视图（手机端复用
+   同一份渲染函数）里也能取值，且切换视图时选择不该丢。 */
+let creditUid = '';
+function creditUidValue() { return creditUid; }
+// creditQuery 组装 /panel/api/credit_history 的查询串：条数 + 可选账号过滤。
+function creditQuery() {
+  const q = 'limit=' + creditLimitValue();
+  const uid = creditUidValue();
+  return uid ? q + '&uid=' + encodeURIComponent(uid) : q;
+}
+/* creditAccountOptions 填充「账号」下拉：数据来自 /overview 的账号池快照（含备注），
+   保证筛选器与账号池看到的是同一份名单；已不存在的账号（历史流水里有、池里已移除）
+   追加在末尾，避免选中的 uid 变成「全部账号」而让用户误以为筛选失效。 */
+function creditAccountOptions(d) {
+  const sel = $('creditUid');
+  if (!sel) return;
+  const seen = new Map();
+  const add = (uid, who) => { if (uid && !seen.has(uid)) seen.set(uid, who || String(uid).slice(0, 8)); };
+  for (const a of ((overviewData && overviewData.accounts) || [])) add(a.uid, a.nickname);
+  for (const a of ((d && d.summary && d.summary.accounts) || [])) add(a.uid, a.account);
+  const cur = creditUidValue();
+  if (cur && !seen.has(cur)) add(cur, cur.slice(0, 8));
+  const opts = ['<option value="">全部账号</option>'];
+  for (const [uid, who] of [...seen.entries()].sort((x, y) => String(x[1]).localeCompare(String(y[1]), 'zh-CN'))) {
+    opts.push('<option value="' + esc(uid) + '">' + esc(who) + '</option>');
+  }
+  sel.innerHTML = opts.join('');
+  sel.value = cur;
+}
 async function loadCreditHistory() {
   let d = null;
-  try { d = await api('credit_history?limit=' + creditLimitValue()); } catch (e) { d = null; }
+  try { d = await api('credit_history?' + creditQuery()); } catch (e) { d = null; }
+  creditAccountOptions(d);
   renderCreditHistory(d);
 }
 
@@ -1456,6 +1487,10 @@ if ($('btnReqReload')) $('btnReqReload').onclick = loadLogs;
 // 加一个默认收窄的区间会让打开页面时看到的条数凭空变少。
 if ($('reqRange')) trangeBind('reqRange', loadLogs, '0');
 if ($('creditLimit')) $('creditLimit').onchange = loadCreditHistory;
+if ($('creditUid')) $('creditUid').onchange = () => {
+  creditUid = $('creditUid').value;
+  loadCreditHistory();
+};
 if ($('btnCreditReload')) $('btnCreditReload').onclick = loadCreditHistory;
 
 function requestLogText(e) {

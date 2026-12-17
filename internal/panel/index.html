@@ -1502,6 +1502,11 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <h3>变动明细 <span class="hint">每次真实查到余额与上次比对，变动即留痕</span></h3>
           <span class="grow"></span>
           <span class="note" id="creditNote">—</span>
+          <label class="sel-note">账号
+            <select id="creditUid" aria-label="按账号筛选">
+              <option value="" selected>全部账号</option>
+            </select>
+          </label>
           <label class="sel-note">条数
             <select id="creditLimit" aria-label="读取条数">
               <option value="100" selected>最近 100 条</option>

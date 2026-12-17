@@ -26,7 +26,7 @@
 
 ## 桌面端：相对原版多了什么
 
-> **原版** = 上游作者的版本（本 README 下半部分「原作者 README 原文」）。下面把本仓库在它之上做的事按**能力**归类，不再逐版本罗列；版本号统一为 `v1.16.2`（`cmd/server/main.go` 的 `appVersion`、git tag、APK 的 `versionName` 三者同号，自 v1.16.2 起不带 `-panel` 后缀）。
+> **原版** = 上游作者的版本（本 README 下半部分「原作者 README 原文」）。下面把本仓库在它之上做的事按**能力**归类，不再逐版本罗列；版本号统一为 `v1.16.3`（`cmd/server/main.go` 的 `appVersion`、git tag、APK 的 `versionName` 三者同号，自 v1.16.2 起不带 `-panel` 后缀）。
 > 新增配置项默认值**一律兼容旧 `config.json`**，直接替换二进制即可升级。
 
 ### 一、账号池与风控
@@ -127,7 +127,7 @@
 
 只想让手机每天自己签到、做任务、领积分，不想开电脑时用这个。
 
-**直接下载**：从 [Releases](https://github.com/longyanbo1224-debug/wb2api-panel-Pro/releases) 下载 `wb2api-tasks-v1.16.2.apk`（与桌面端同一个 workflow 构建、同一个 Release 发布），传到手机安装即可。
+**直接下载**：从 [Releases](https://github.com/longyanbo1224-debug/wb2api-panel-Pro/releases) 下载 `wb2api-tasks-v1.16.3.apk`（与桌面端同一个 workflow 构建、同一个 Release 发布），传到手机安装即可。
 
 也可以本地打包：
 
