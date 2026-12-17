@@ -211,8 +211,22 @@ input::placeholder { color: var(--ink-3); opacity: .8; }
 .stat.good::before { background: var(--ok); opacity: 1; }
 .stat.warn::before { background: var(--warn); opacity: 1; }
 .stat.bad::before { background: var(--bad); opacity: 1; }
-.stat .v { font-size: 27px; font-weight: 650; letter-spacing: -.03em; margin-top: 2px; }
-.stat .k { margin-top: 6px; font-size: 11.5px; letter-spacing: .01em; }
+/* 统计卡：改成上下两端对齐的 flex 列——数值贴顶、标签贴底。
+   这样七张卡的标签永远落在同一条水平线上，与数字字号无关：
+   「积分剩余 / 总额」的数值为了放得下会比邻格小一号，但它的标签仍然和
+   「粘性会话」「已暂停选号」齐平，视觉上不再高低错落。
+   （原来是普通流式布局 + .k 的 margin-top:6px：数值行高一变，标签基线就跟着跑。） */
+.stat {
+  display: flex; flex-direction: column; justify-content: space-between;
+}
+.stat .v { font-size: 27px; font-weight: 650; letter-spacing: -.03em; margin-top: 2px; line-height: 1.2; }
+.stat .k { margin-top: 6px; font-size: 11.5px; letter-spacing: .01em; line-height: 1.3; }
+/* 「积分剩余 / 总额」是七格里最长的数值：只缩字号（不动 line-height），
+   宽屏靠 auto 轨 + clamp 字号保证不裁；窄屏走 mobile.css 的两列栅格。 */
+@media (min-width: 761px) {
+  .stats { grid-template-columns: repeat(5, minmax(0, 1fr)) minmax(0, auto) minmax(0, 1fr); }
+  #statCredits .v { font-size: clamp(17px, 1.55vw, 24px); }
+}
 .stat.good .v { color: var(--ink); } .stat.warn .v { color: var(--ink); } .stat.bad .v { color: var(--ink); }
 .stat.good .k { color: var(--ok); } .stat.warn .k { color: var(--warn); } .stat.bad .k { color: var(--bad); }
 
@@ -282,11 +296,19 @@ input::placeholder { color: var(--ink-3); opacity: .8; }
 @keyframes tstIn { from { opacity: 0; transform: translateY(8px) scale(.98); } }
 @media (prefers-reduced-motion: reduce) { .tst { animation: none; } }
 
-/* ══ 10. 配置页卡片 ════════════════════════════════════════════════════ */
+/* ══ 10. 配置页卡片 ════════════════════════════════════════════════════
+   同一行卡片等高：index.html 的 .cfg-grid 是 align-items:start，哪张卡多一行
+   hint（「成长任务自动执行」那行说明）哪张就比邻卡高一截，一行里参差不齐。
+   改成 stretch 后每行卡片顶底对齐，多出来的空白留在卡内底部；
+   卡片本身转成 flex 列并禁止子元素收缩，避免说明文字被挤掉。
+   注意 auto-fit 列数随宽度变，等高只发生在同一行内，不会把整段拉成一样高。 */
+#view-config .cfg-grid { align-items: stretch; }
 #view-config .cfg-card {
   border-radius: 11px; background: var(--surface-2);
   transition: border-color .14s, background .14s;
+  display: flex; flex-direction: column;
 }
+#view-config .cfg-card > * { flex: none; }
 #view-config .cfg-card:hover { border-color: color-mix(in srgb, var(--accent) 40%, var(--line-soft)); }
 #view-config .sec > h4 { letter-spacing: .08em; text-transform: uppercase; font-size: 11px; }
 

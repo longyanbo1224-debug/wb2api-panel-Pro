@@ -884,25 +884,6 @@ $('btnActivityAll').onclick = async () => {
   catch (e) { toast(e.message, 'err'); }
 };
 
-/* 批量暂停 / 恢复选号：作用于「当前筛选」下的全部账号（逐个调单号接口，串行）。 */
-async function batchSetPause(pause) {
-  const list = (accLast || []).filter(accMatchFilter);
-  if (!list.length) { toast('当前筛选下没有账号', 'err'); return; }
-  const verb = pause ? '暂停选号' : '恢复选号';
-  if (!confirm('将对「当前筛选」下的 ' + list.length + ' 个账号执行：' + verb + '。确认继续？')) return;
-  let ok = 0, fail = 0;
-  for (const s of list) {
-    try {
-      await api('accounts/' + encodeURIComponent(s.uid) + (pause ? '/pause' : '/resume'), { method: 'POST' });
-      ok++;
-    } catch (e) { fail++; }
-  }
-  toast(verb + '完成：成功 ' + ok + '，失败 ' + fail, fail ? 'err' : 'ok');
-  loadOverview(true);
-}
-if ($('btnBatchPause')) $('btnBatchPause').onclick = () => batchSetPause(true);
-if ($('btnBatchResume')) $('btnBatchResume').onclick = () => batchSetPause(false);
-
 /* ── 模型 ─────────────────────────────────────────────────────────── */
 /* 实测上限标注：scripts/probe_max_tokens.py --panel-out 写入探测结果，
    /panel/api/model_probes 只读透传。探测键带域前缀（cn:glm-5.2），模型表

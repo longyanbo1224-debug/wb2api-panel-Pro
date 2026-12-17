@@ -827,8 +827,6 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
               <option value="disabled">已禁用</option>
             </select>
           </label>
-          <button class="xs" id="btnBatchPause" title="暂停「当前筛选结果」中全部账号的选号（保留签到 / 保活）">批量暂停选号</button>
-          <button class="xs" id="btnBatchResume" title="恢复「当前筛选结果」中全部账号的选号">批量恢复选号</button>
           <button class="xs" id="btnRemarks">备注</button>
           <button class="xs" id="btnCheckinAll">全部签到</button>
           <button class="xs" id="btnTravelAll">旅行巡检</button>
@@ -1179,7 +1177,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
                     <input type="checkbox" name="growth_enabled" checked></div>
                   <label class="fld"><span class="lb">执行时点（小时，逗号分隔）</span>
                     <input name="growth_hours" placeholder="1">
-                    <span class="hint">每日到点自动「扫描 + 执行全部待办」（Sequential 任务链零点解锁后自动推进，建议零点后）</span></label>
+                    <span class="hint">每日到点自动「扫描 + 执行全部待办」；任务链零点解锁，建议设在零点后</span></label>
                 </div>
                 <div class="cfg-card">
                   <div class="switch"><span class="lb">任务补领清扫</span>
