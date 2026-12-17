@@ -29,6 +29,22 @@ type Snapshot struct {
 	// NarrationOff 关闭预告式收尾救援（features.narration_enabled=false）。
 	// 默认 false（开启），与上游 livecfg 口径一致。
 	NarrationOff bool
+	// ModelImageInput 逐模型图片输入开关（config models.image_input）：键为归一化后的
+	// "cn:x"/"global:x"，值为是否允许该模型接收图片输入。键不存在 = 不干预，按上游
+	// 目录能力（supports_images）裁决；显式 true/false = 覆盖上游能力，false 时带图
+	// 请求在网关侧直接回 400（不打上游、不占选号），true 时即使上游目录未标注视觉
+	// 能力也放行。面板保存后热生效。
+	ModelImageInput map[string]bool
+}
+
+// ImageInputFor 返回该模型图片输入的覆盖值与是否存在覆盖。
+// realm/bare 由调用方剥好前缀；键不存在返回 (false, false)。
+func (s Snapshot) ImageInputFor(realm, bare string) (allow bool, overridden bool) {
+	if len(s.ModelImageInput) == 0 || bare == "" {
+		return false, false
+	}
+	v, ok := s.ModelImageInput[realm+":"+bare]
+	return v, ok
 }
 
 // ModelRoute 一条模型路由：客户端裸模型名匹配 Match（支持 * / ? 通配，大小写不敏感）
@@ -87,6 +103,33 @@ func NormalizeHiddenModels(hidden []string) map[string]struct{} {
 		} else {
 			out["cn:"+m] = struct{}{}
 			out["global:"+m] = struct{}{}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// NormalizeModelImageInput 归一化 models.image_input 的键为 "cn:x"/"global:x" 全量形式
+// （口径与 NormalizeHiddenModels 完全一致：带合法前缀只作用于该域，裸名两域都写）。
+// 值为 bool，语义为「该模型是否允许图片输入」。空条目跳过；返回 nil 表示不干预。
+// 返回的 map 只读共享，调用方不得修改。
+func NormalizeModelImageInput(in map[string]bool) map[string]bool {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(in)*2)
+	for k, v := range in {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		if prefix, bare, ok := strings.Cut(k, ":"); ok && (prefix == "cn" || prefix == "global") {
+			out[prefix+":"+bare] = v
+		} else {
+			out["cn:"+k] = v
+			out["global:"+k] = v
 		}
 	}
 	if len(out) == 0 {

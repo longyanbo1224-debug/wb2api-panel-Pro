@@ -428,8 +428,9 @@ func applyModelInfoFields(entry map[string]any, mi upstream.ModelInfo) map[strin
 // 纯动态：动态拉取失败/无号 → 该域空列表，无静态兜底。
 func (h *Handler) modelList() []map[string]any {
 	out := make([]map[string]any, 0)
-	// models.hidden 黑名单：快照外提，避免逐条目重复 Load。
-	hidden := h.loadLive().HiddenModels
+	// models.hidden 黑名单 + models.image_input 图片开关：快照外提，避免逐条目重复 Load。
+	lv := h.loadLive()
+	hidden := lv.HiddenModels
 	for _, mi := range h.fetchDynamicModels() {
 		if _, ok := hidden["cn:"+mi.ID]; ok {
 			continue
@@ -454,6 +455,12 @@ func (h *Handler) modelList() []map[string]any {
 		entry = applyModelInfoFields(entry, mi)
 		if mi.PaidVariantOf != "" {
 			entry["paid_variant_of"] = "cn:" + mi.PaidVariantOf
+		}
+		// models.image_input 逐模型图片开关：显式覆盖上游目录能力。
+		// true → 即使目录未标注视觉也透出 supports_images（客户端敢发图）；
+		// false → 即使目录标注视觉也抹掉（客户端菜单不再提供视觉入口）。
+		if allow, ok := lv.ImageInputFor("cn", mi.ID); ok {
+			entry["supports_images"] = allow
 		}
 		// effort 能力透出——远端 supportedEfforts 权威，缺失落到 CN 静态兜底表
 		// （客户端可发现档位，不再盲传）。无档位 → 省略字段。
@@ -501,6 +508,10 @@ func (h *Handler) modelList() []map[string]any {
 			entry["context_length"] = upstream.ContextWindowListingV4(id, remoteCtx, h.cfg.Upstream.HTTP)
 			if mo, ok := upstream.MaxOutputTokensListingV4(id, remoteOut, h.cfg.Upstream.HTTP); ok {
 				entry["max_output_tokens"] = mo
+			}
+			// models.image_input 逐模型图片开关（global 域同口径，见 CN 分支）。
+			if allow, ok := lv.ImageInputFor("global", id); ok {
+				entry["supports_images"] = allow
 			}
 			if efforts, def := upstream.EffortListing("global", id, globalEfforts[id], globalDefaults[id]); efforts != nil {
 				entry["reasoning_supported_efforts"] = efforts
@@ -664,6 +675,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// models.image_input 逐模型图片开关：显式 false 的模型，带图请求在网关侧直接拒绝，
+	// 不打上游、不占选号（与 hidden 对称——列表里抹掉能力只是让客户端知难而退，
+	// 真正把关在这里）。未配置该模型 = 不干预，交给上游裁决。
+	// reqHasImage 在此就地判定（hasImagePart 是一次轻量 JSON 扫描）：下面 sticky /
+	// turnKey / 改写链路都靠它，改写前取才不会漂。
+	reqHasImage := hasImagePart(body)
+	if allow, overridden := h.loadLive().ImageInputFor(realm, bareModel); overridden && !allow && reqHasImage {
+		writeOpenAIErrorHint(w, http.StatusBadRequest, "image_input_disabled",
+			"image input is disabled for this model by gateway configuration",
+			"models.image_input has this model set to false; send text-only messages or pick another model")
+		st.status = http.StatusBadRequest
+		st.outcome = reqlog.OutcomeHTTPError
+		return
+	}
+
 	// 11140 风控连坐暂停：该域短窗多号被上游限制，派发暂停期内快速失败
 	// （503 + Retry-After），不再把健康号送进同一波风控。
 	if d := h.restrict.remaining(realm); d > 0 {
@@ -710,10 +736,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 入键（防不同会话同轮文本互撞）。
 	// 必须在下方 prompt.Rewrite 之前取——改写会动 messages 内容，之后取会让键漂移。
 	turnKey := session.TurnKey(body)
-
-	// gateway_hint 判定所需的请求形态（image_url part）：在改写前取（与 turnKey
-	// 同理）。11133「模型不支持图片」指向的前提。
-	reqHasImage := hasImagePart(body)
 
 	// 在途租约：成功选中即占名额；函数出口（含成功 return 与 panic）统一释放。
 	var heldUID string

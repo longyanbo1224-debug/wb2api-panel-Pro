@@ -200,6 +200,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/credit_history", p.withAuth(p.creditHistory))
 	p.mux.HandleFunc("GET /panel/api/balance_history", p.withAuth(p.balanceHistory))
 	p.mux.HandleFunc("GET /panel/api/models", p.withAuth(p.models))
+	p.mux.HandleFunc("POST /panel/api/models/image_input", p.withAuth(p.setModelImageInput))
 	p.mux.HandleFunc("POST /panel/api/login/start", p.withAuth(p.loginStart))
 	p.mux.HandleFunc("GET /panel/api/login/poll", p.withAuth(p.loginPoll))
 	p.mux.HandleFunc("GET /panel/api/login/regions", p.withAuth(p.loginRegions))
@@ -738,6 +739,7 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 					if mi.PaidVariantOf != "" {
 						e["paid_variant_of"] = "cn:" + mi.PaidVariantOf
 					}
+					p.applyImageInputOverride(e, "cn", mi.ID)
 					out = append(out, e)
 				}
 				// 付费变体（ModelRateLimitCap.paidId）：客户端菜单把它并进免费行，面板
@@ -750,6 +752,7 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 					if mi.PaidVariantOf != "" {
 						e["paid_variant_of"] = "cn:" + mi.PaidVariantOf
 					}
+					p.applyImageInputOverride(e, "cn", mi.ID)
 					out = append(out, e)
 				}
 			}
@@ -773,6 +776,7 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 						if mi.PaidVariantOf != "" {
 							e["paid_variant_of"] = "global:" + mi.PaidVariantOf
 						}
+						p.applyImageInputOverride(e, "global", mi.ID)
 						out = append(out, e)
 					}
 					for _, mi := range p.cfg.Upstream.PaidVariantModels("global") {
@@ -783,6 +787,7 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 						if mi.PaidVariantOf != "" {
 							e["paid_variant_of"] = "global:" + mi.PaidVariantOf
 						}
+						p.applyImageInputOverride(e, "global", mi.ID)
 						out = append(out, e)
 					}
 				}
@@ -799,6 +804,19 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "models": out})
+}
+
+// applyImageInputOverride 把 models.image_input 的逐模型图片开关叠到面板模型条目上：
+// 有覆盖时 supports_images 按覆盖值输出（true 放行 / false 关闭），并附 image_input
+// （覆盖值）与 image_input_source（"config"）供前端渲染开关状态；无覆盖时原样不动，
+// 面板看到的就是上游目录能力。同一份 livecfg 快照同时驱动 /v1/models 与带图准入，
+// 三处口径一致。
+func (p *Panel) applyImageInputOverride(entry map[string]any, realm, bare string) {
+	if allow, ok := p.cfg.Live.Load().ImageInputFor(realm, bare); ok {
+		entry["supports_images"] = allow
+		entry["image_input"] = allow
+		entry["image_input_source"] = "config"
+	}
 }
 
 // panelModelEntry 构造单个模型条目（两域共用）：id 带 realm 前缀（调用值即显示值），

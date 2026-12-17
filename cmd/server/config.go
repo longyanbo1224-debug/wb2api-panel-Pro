@@ -210,6 +210,13 @@ type Config struct {
 		// Routes 模型路由表（models.routes）：按顺序首条命中的规则把客户端裸模型名改写到
 		// 目标域/模型；客户端显式 cn:/global: 前缀永远不被改写。空 = 不路由。
 		Routes []livecfg.ModelRoute `json:"routes"`
+		// ImageInput 逐模型图片输入开关（models.image_input）：键为模型名（裸名 = 两域同时
+		// 生效；"cn:xxx" / "global:xxx" = 只作用于该域），值为是否允许该模型接收图片输入。
+		// 键不存在 = 不干预，按上游目录能力裁决；显式 false = 带图请求在网关侧直接回 400
+		// （不打上游、不占选号）；显式 true = 即使上游目录未标注视觉能力也放行。
+		// 生效点：GET /v1/models 与面板模型目录的 supports_images 输出、POST /v1/chat/completions
+		// 的带图请求准入。面板保存后经 livecfg 热生效，无需重启。
+		ImageInput map[string]bool `json:"image_input"`
 	} `json:"models"`
 
 	Prompt struct {

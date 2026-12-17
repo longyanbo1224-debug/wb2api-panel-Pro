@@ -287,6 +287,14 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
 .tag.bad { background: var(--bad-soft); color: var(--bad); }
 .tag.mute { background: var(--surface-2); color: var(--ink-3); border: 1px solid var(--line); }
 .md-avail { flex: none; padding: 0 6px; font-size: 10.5px; line-height: 16px; }
+/* 模型表「图片输入」列：三态下拉按内容定宽，不随表格拉伸（拉伸会把下拉拉成一大条空白）。 */
+.md-img { white-space: nowrap; }
+.md-img-sel {
+  font: inherit; font-size: 12px; padding: 2px 4px; max-width: 92px;
+  border: 1px solid var(--line); border-radius: 6px;
+  background: var(--surface); color: var(--ink-2); cursor: pointer;
+}
+.md-img-sel:disabled { opacity: .55; cursor: progress; }
 .rate-limits { margin-top: 6px; }
 .acts { display: flex; gap: 5px; justify-content: flex-end; white-space: nowrap; }
 .acts button { padding: 3.5px 8px; font-size: 12.5px; white-space: nowrap; flex: none; }
@@ -966,7 +974,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         </div>
         <div class="tbl-wrap">
         <table class="acc md">
-          <thead><tr><th class="mark" aria-hidden="true"></th><th>模型</th><th>积分倍率</th><th>默认档</th><th>支持的思考档位</th><th>上下文长度</th><th>最大输出</th></tr></thead>
+          <thead><tr><th class="mark" aria-hidden="true"></th><th>模型</th><th>积分倍率</th><th>默认档</th><th>支持的思考档位</th><th>上下文长度</th><th>图片输入</th><th>最大输出</th></tr></thead>
           <tbody id="mdBody"></tbody>
         </table>
         </div>

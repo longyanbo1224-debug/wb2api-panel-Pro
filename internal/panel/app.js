@@ -379,6 +379,7 @@ function go(v) {
   // 每轮刷新）。不再「打开账号池就打上游」——逐账号实时查在账号多时会卡死面板。
   // 完整逐包明细由卡片上的「检查」按钮显式触发（loadPackages/loadExpiry）。
   if (v === 'taskscenter') { reattachQueueView(); loadTaskHistory(); }
+  rearmPoll();   // 切视图后按新视图的节奏重新挂轮询
 }
 document.querySelectorAll('.nav a').forEach(a => a.onclick = e => { e.preventDefault(); go(a.dataset.view); history.replaceState(null, '', '#' + a.dataset.view); });
 /* 首次进入延到本轮脚本求值之后再 go()。
@@ -437,12 +438,25 @@ function renderAccountCards(shown, list) {
   if (!box) return;
   if (!list.length) {
     box.innerHTML = '<div class="empty"><div class="big">账号池是空的</div>点击右上角「添加账号」登录一个 WorkBuddy 账号</div>';
+    box.dataset.sig = '';
     return;
   }
   if (!shown.length) {
     box.innerHTML = '<div class="empty"><div class="big">没有符合筛选的账号</div>切换右上角「筛选」查看其他状态</div>';
+    box.dataset.sig = '';
     return;
   }
+  // 同 renderAccounts：5 秒轮询下内容没变就不重建卡片，避免打断输入与滚动。
+  const sig = (accSel || '') + '|' + shown.map(s => {
+    const bl = (new Date(s.breaker_until || 0) - Date.now()) / 1000;
+    const dg = (new Date(s.degrade_until || 0) - Date.now()) / 1000;
+    return s.uid + ':' + (s.credits == null ? '' : s.credits) + ':' + (s.credits_total || 0) + ':' +
+      (s.disabled ? 1 : 0) + (s.paused ? 1 : 0) + ':' + (s.checkin_done ? 1 : 0) + ':' +
+      Math.ceil(Math.max(s.cool_remaining_sec || 0, bl > 0 ? bl : 0, dg > 0 ? dg : 0) / 10) + ':' +
+      (s.last_success || '') + ':' + (remarkOf(s.uid) || '') + ':' + (s.reason || '');
+  }).join('|');
+  if (sig === box.dataset.sig) return;
+  box.dataset.sig = sig;
   const maxCred = Math.max(1, ...list.map(s => s.credits || 0));
   box.innerHTML = shown.map(s => {
     const bl = (new Date(s.breaker_until || 0) - Date.now()) / 1000;
@@ -527,12 +541,27 @@ function renderAccounts(list) {
   tb.classList.toggle('single', !!accSel && shown.length === 1);
   if (!list.length) {
     tb.innerHTML = '<tr><td colspan="9"><div class="empty"><div class="big">账号池是空的</div>点击右上角「添加账号」，用浏览器登录一个 WorkBuddy 账号</div></td></tr>';
+    tb.dataset.sig = '';
     return;
   }
   if (!shown.length) {
     tb.innerHTML = '<tr><td colspan="9"><div class="empty"><div class="big">没有符合筛选的账号</div>切换右上角「筛选」查看其他状态</div></td></tr>';
+    tb.dataset.sig = '';
     return;
   }
+  // 5 秒轮询会走到这里：内容与上次一致就整表跳过重绘。重新 innerHTML 会打断正在
+  // 输入的备注框、丢掉按钮 hover / focus、让表格横向滚动条跳回开头。签名只收
+  // 「会变的东西」——冷却剩余按 10 秒取整，否则每轮都在变、签名永远不等。
+  const sig = (accSel || '') + '|' + accFilter + '|' + shown.map(s => {
+    const bl = (new Date(s.breaker_until || 0) - Date.now()) / 1000;
+    const dg = (new Date(s.degrade_until || 0) - Date.now()) / 1000;
+    return s.uid + ':' + (s.credits == null ? '' : s.credits) + ':' + (s.credits_total || 0) + ':' +
+      (s.disabled ? 1 : 0) + (s.paused ? 1 : 0) + ':' + (s.checkin_done ? 1 : 0) + ':' +
+      Math.ceil(Math.max(s.cool_remaining_sec || 0, bl > 0 ? bl : 0, dg > 0 ? dg : 0) / 10) + ':' +
+      (s.last_success || '') + ':' + (remarkOf(s.uid) || '') + ':' + (s.reason || '');
+  }).join('|');
+  if (sig === tb.dataset.sig) return;
+  tb.dataset.sig = sig;
   // 有总额度（credits_total）→ 进度条按自身 剩余/总额 百分比；旧数据无总额 → 退回池内最高=100%
   const maxCred = Math.max(1, ...list.map(s => s.credits || 0));
   tb.innerHTML = shown.map(s => {
@@ -610,8 +639,14 @@ function renderModelLocks(rows) {
   if (!rows || !rows.length) {
     tb.innerHTML = '<tr><td colspan="8"><div class="empty">当前没有模型级限流 —— 所有模型均可选</div></td></tr>';
     if (note) note.textContent = '';
+    tb.dataset.sig = '';
     return;
   }
+  // 5 秒轮询：内容没变就不重绘（解锁倒计时按 10 秒取整，否则签名每轮都变）。
+  const sig = rows.map(r => r.model + ':' + r.realm + ':' + r.state + ':' + (r.servable || 0) + '/' + (r.total || 0) +
+    ':' + (r.locked || 0) + ':' + (r.unlock_at || '') + ':' + (r.fully_unlock_at || '') + ':' + (r.reason || '')).join('|');
+  if (sig === tb.dataset.sig) return;
+  tb.dataset.sig = sig;
   const STATE = { locked: ['bad', '整池不可用'], starved: ['warn', '没号可用'], partial: ['warn', '部分限流'] };
   const left = iso => {
     const ms = parseAPITime(iso);
@@ -920,7 +955,7 @@ function rateCell(m) {
 
 async function loadModels() {
   const tb = $('mdBody');
-  tb.innerHTML = '<tr><td colspan="7"><div class="empty">正在向上游查询…</div></td></tr>';
+  tb.innerHTML = '<tr><td colspan="8"><div class="empty">正在向上游查询…</div></td></tr>';
   try {
     // 探测、模型锁与最近请求都是本地可选增强：任一失败不影响模型目录本身。
     // 可用性标签不额外发推理请求，只用模型锁和最近真实请求结果合成。
@@ -931,11 +966,13 @@ async function loadModels() {
       api('request_metrics').catch(() => ({})),
     ]);
     mdAll = d.models || [];
+    // 上游目录原始能力快照：撤销覆盖（跟随上游）时要回落到它，而不是回落到已被覆盖的值。
+    mdAll.forEach(m => { if (m.image_input_source !== 'config') m._up_images = m.supports_images; });
     mdProbes = pr.probes || {};
     mdLocks = Array.isArray(st.model_locks) ? st.model_locks : [];
     mdRecent = Array.isArray(rm.recent) ? rm.recent : [];
     if (!mdAll.length) {
-      tb.innerHTML = '<tr><td colspan="7"><div class="empty">上游未返回模型</div></td></tr>';
+      tb.innerHTML = '<tr><td colspan="8"><div class="empty">上游未返回模型</div></td></tr>';
       $('mdCount').textContent = '';
       $('mdNote').textContent = '上游未返回模型';
       return;
@@ -948,7 +985,7 @@ async function loadModels() {
     renderModels();
   } catch (e) {
     mdAll = [];
-    tb.innerHTML = '<tr><td colspan="7"><div class="empty">' + esc(e.message) + '</div></td></tr>';
+    tb.innerHTML = '<tr><td colspan="8"><div class="empty">' + esc(e.message) + '</div></td></tr>';
     $('mdCount').textContent = '';
   }
 }
@@ -1091,14 +1128,62 @@ function mdRowHtml(m, pr) {
     '<td>' + (m.default_effort ? '<span class="tag ok">' + esc(m.default_effort) + '</span>' : '<span style="color:var(--ink-3)">—</span>') + '</td>' +
     '<td class="efs" style="white-space:normal">' + effs + '</td>' +
     '<td class="num">' + (m.context_length ? Math.round(m.context_length / 1000) + 'K' : '—') + '</td>' +
-    outCell(m, pr) + '</tr>';
+    mdImageCell(m) + outCell(m, pr) + '</tr>';
+}
+
+/* mdImageCell 「图片输入」列：三态开关（跟随上游 / 强制允许 / 强制关闭）。
+   保留「跟随上游」是因为它是必须有的语义——上游哪天给某个模型加上或去掉视觉能力，
+   两态开关会把它永久钉死在某个错误状态。
+   只产出 <select data-model=...>，变化由 mdBody 的委托监听统一处理（见 setModelImageInput），
+   不给每行挂闭包。 */
+function mdImageCell(m) {
+  const cur = m.image_input_source === 'config' ? (m.image_input ? 'on' : 'off') : 'auto';
+  const up = m.supports_images ? '上游：支持' : '上游：不支持';
+  const opt = (v, label) => '<option value="' + v + '"' + (cur === v ? ' selected' : '') + '>' + label + '</option>';
+  return '<td class="md-img">' +
+    '<select class="md-img-sel" data-model="' + esc(m.id) + '" title="' + esc(up + '；切换后立即生效，并写入 config.json 的 models.image_input') + '">' +
+    opt('auto', '跟随上游') + opt('on', '强制允许') + opt('off', '强制关闭') + '</select>' +
+    (cur === 'auto' ? '<div class="id" style="font-size:11px;color:var(--ink-3)">' + up + '</div>' : '') +
+    '</td>';
+}
+
+/* setModelImageInput 点开关：写 config.json 的 models.image_input 并热生效。
+   失败回滚到旧值并提示；成功后就地同步该模型的能力位再重绘——不重新 loadModels
+   是因为 /panel/api/models 直连上游、很贵，不能为一次开关打一发。 */
+async function setModelImageInput(sel) {
+  const model = sel.dataset.model;
+  const want = sel.value;
+  const prev = sel.dataset.prev != null ? sel.dataset.prev : 'auto';
+  const allow = want === 'auto' ? null : (want === 'on');
+  sel.disabled = true;
+  try {
+    await api('models/image_input', { method: 'POST', body: JSON.stringify({ model: model, allow: allow }) });
+    sel.dataset.prev = want;
+    const m = mdAll.find(x => x.id === model);
+    if (m) {
+      if (allow == null) {
+        if (m._up_images != null) m.supports_images = m._up_images;
+        delete m.image_input; delete m.image_input_source;
+      } else {
+        if (m._up_images == null) m._up_images = m.supports_images;
+        m.supports_images = allow; m.image_input = allow; m.image_input_source = 'config';
+      }
+    }
+    renderModels();
+    toast('已保存：' + model + ' 图片输入 → ' + (allow == null ? '跟随上游' : allow ? '强制允许' : '强制关闭'), 'ok');
+  } catch (e) {
+    sel.value = prev;
+    toast('保存失败：' + e.message, 'err');
+  } finally {
+    sel.disabled = false;
+  }
 }
 
 function renderModels() {
   const tb = $('mdBody');
   const list = mdSortList(mdAll.filter(m => mdMatch(m)));
   if (!list.length) {
-    tb.innerHTML = '<tr><td colspan="7"><div class="empty">没有符合当前筛选条件的模型</div></td></tr>';
+    tb.innerHTML = '<tr><td colspan="8"><div class="empty">没有符合当前筛选条件的模型</div></td></tr>';
   } else {
     tb.innerHTML = list.map(m => mdRowHtml(m, mdProbeOf(m.id))).join('');
   }
@@ -1129,6 +1214,11 @@ for (const [id, key] of [['mdRealm', 'realm'], ['mdCap', 'cap'], ['mdEffort', 'e
 }
 $('mdReset').onclick = resetModelFilter;
 $('btnModels').onclick = loadModels;
+// 图片输入开关：事件委托到表体（行是重绘出来的，逐行挂监听会在每次重绘后失效）。
+$('mdBody').addEventListener('change', ev => {
+  const sel = ev.target.closest('select.md-img-sel');
+  if (sel) setModelImageInput(sel);
+});
 
 /* ── 日志（频道：全部/任务/对话/系统） ─────────────────────────────── */
 let logCh = 'all';
@@ -1933,7 +2023,8 @@ $('btnImport').onclick = async () => {
 
 /* ── 导出账号（迁移用：桌面 ↔ 桌面 / 桌面 ↔ 手机）─────────────────────
    导出内容与导入端同格式，额外带 note（备注）。手机端 WebView 里 <a download>
-   不一定生效，所以同时提供「复制」作为兜底。 */
+   完全不生效（点了没反应），所以「保存文件」走原生桥 nativeSave，直接写进
+   「下载」目录；桌面浏览器没有那个桥，自动退回 <a download>。 */
 if ($('btnExport')) $('btnExport').onclick = async () => {
   const btn = $('btnExport');
   const label = btn.textContent;
@@ -1961,6 +2052,7 @@ if ($('btnExportCopy')) $('btnExportCopy').onclick = () =>
 if ($('btnExportSave')) $('btnExportSave').onclick = () => {
   try {
     const blob = new Blob([$('exportBody').value], { type: 'application/json' });
+    if (nativeSave('cockpit-accounts.json', blob)) return;
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = 'cockpit-accounts.json';
@@ -1992,6 +2084,7 @@ if ($('btnExportZip')) $('btnExportZip').onclick = async () => {
     if (r.status === 401) { openKey(); throw new Error('密钥无效或未填写'); }
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const blob = await r.blob();
+    if (nativeSave('wb2api-accounts.zip', blob)) { toast('ZIP 已保存到「下载」目录', 'ok'); return; }
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = 'wb2api-accounts.zip';
@@ -2239,20 +2332,32 @@ if ($('btnCompClaimAll')) $('btnCompClaimAll').onclick = async () => {
   }
 };
 
-/* ── 轮询 ─────────────────────────────────────────────────────────── */
+/* ── 轮询 ───────────────────────────────────────────────────────────
+   轮询按视图分级：账号池 5 秒（余额是面板主数据），其余视图 15 秒（日志 / 积分历史 /
+   任务队列变化慢，5 秒纯属浪费上游与重绘）。页面不可见（切到后台标签页、锁屏）时整体
+   暂停，回到前台立刻补一轮——手机端开着面板挂后台时，这一条能省掉全部空转请求。 */
+const POLL_MS = { accounts: 5000, taskscenter: 5000 };
+const POLL_MS_DEFAULT = 15000;
+function pollMs() { return POLL_MS[view] || POLL_MS_DEFAULT; }
 function refreshVisible() {
+  if (document.hidden) return;
   if (view === 'accounts') { loadOverview(true); renderCachedCompensation(); }
   else if (view === 'logs') loadLogs();
   else if (view === 'credithist') loadCreditHistory();
   else if (view === 'taskscenter') reattachQueueView();
 }
+function rearmPoll() {
+  if (refTimer) clearInterval(refTimer);
+  refTimer = setInterval(refreshVisible, pollMs());
+}
 function start() {
   loadOverview(true);
   loadCompensation();                       // 补偿状态：首次进页面查一次（之后靠新鲜窗口）
-  if (refTimer) clearInterval(refTimer);
-  refTimer = setInterval(refreshVisible, 5000);
+  rearmPoll();
   checkAuthGate();
 }
+/* 切视图时按新视图的节奏重新挂定时器；标签页从后台回到前台时立刻补一轮。 */
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { refreshVisible(); rearmPoll(); } else if (refTimer) { clearInterval(refTimer); refTimer = null; } });
 async function checkAuthGate() {
   try { await api('overview'); }
   catch (e) { if (String(e.message).includes('密钥') || String(e.message).includes('api_key')) return; }
@@ -4436,6 +4541,25 @@ if ($('btnCompFold')) {
   };
 }
 applyCompFold();
+
+/* ══ 手机壳：保存导出文件 ═══════════════════════════════════════════════════
+   WebView 对 blob: + <a download> 一律静默忽略（点起来像没反应）。壳里存在
+   Wb2ApiApp.saveFile(name, mime, base64) 时，把 blob 读成 base64 交给原生落盘；
+   桌面浏览器没有这个对象，退回普通的 <a download>。 */
+function nativeSave(name, blob) {
+  const app = window.Wb2ApiApp;
+  if (!app || typeof app.saveFile !== 'function') return false;
+  const rd = new FileReader();
+  rd.onerror = () => toast('导出失败：读取内容出错', 'err');
+  rd.onload = () => {
+    try {
+      const b64 = String(rd.result || '').replace(/^data:[^,]*,/, '');
+      app.saveFile(name, blob.type || 'application/octet-stream', b64);
+    } catch (e) { toast('导出失败：' + e.message, 'err'); }
+  };
+  rd.readAsDataURL(blob);
+  return true;
+}
 
 /* ══ 手机壳悬浮齿轮：有弹层时让开 ══════════════════════════════════════════
    Android 的齿轮是原生 View，永远画在 WebView 之上；任务抽屉、更多菜单、导入

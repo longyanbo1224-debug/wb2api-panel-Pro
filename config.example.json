@@ -69,9 +69,10 @@
     "narration_enabled": true
   },
   "models": {
-    "_comment": "hidden: 不对外暴露的模型黑名单。裸名=两域都藏；\"cn:xxx\"/\"global:xxx\"=只藏该域。/v1/models 列表过滤 + chat 点名拒绝，面板保存后热生效。routes: 有序模型路由表（match 支持 * ? 通配，target 必须带 cn:/global: 前缀），按数组顺序首条命中，热生效。",
+    "_comment": "hidden: 不对外暴露的模型黑名单。裸名=两域都藏；\"cn:xxx\"/\"global:xxx\"=只藏该域。/v1/models 列表过滤 + chat 点名拒绝，面板保存后热生效。routes: 有序模型路由表（match 支持 * ? 通配，target 必须带 cn:/global: 前缀），按数组顺序首条命中，热生效。image_input: 逐模型图片输入开关，键为模型名（裸名=两域同时生效，\"cn:xxx\"/\"global:xxx\"=只作用于该域），值 true=强制允许 / false=强制关闭；键不存在=不干预、按上游目录能力裁决。false 时带图请求在网关侧直接回 400（不打上游、不占选号），热生效。",
     "hidden": [],
-    "routes": []
+    "routes": [],
+    "image_input": {}
   },
   "prompt": {
     "mode": "passthrough",

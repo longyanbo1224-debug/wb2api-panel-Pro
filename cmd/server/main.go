@@ -321,6 +321,7 @@ func main() {
 		RecordClientInfo:     cfg.Logging.RequestClientInfo,
 		HiddenModels:         livecfg.NormalizeHiddenModels(cfg.Models.Hidden),
 		ModelRoutes:          cfg.Models.Routes,
+		ModelImageInput:      livecfg.NormalizeModelImageInput(cfg.Models.ImageInput),
 		RestrictionHold:      cfg.RestrictionHoldDur,
 		NarrationOff:         !cfg.Features.NarrationEnabled,
 	})
@@ -636,6 +637,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		RecordClientInfo:     newCfg.Logging.RequestClientInfo,
 		HiddenModels:         livecfg.NormalizeHiddenModels(newCfg.Models.Hidden),
 		ModelRoutes:          newCfg.Models.Routes,
+		ModelImageInput:      livecfg.NormalizeModelImageInput(newCfg.Models.ImageInput),
 		RestrictionHold:      newCfg.RestrictionHoldDur,
 		NarrationOff:         !newCfg.Features.NarrationEnabled,
 	})

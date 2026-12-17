@@ -2,18 +2,22 @@ package com.wb2api.tasks;
 
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
 import android.os.PowerManager;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.text.InputType;
+import android.util.Base64;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -30,7 +34,12 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
 import java.util.TimeZone;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * 唯一界面：把本机引擎的面板装进 WebView。
@@ -67,6 +76,9 @@ public class MainActivity extends Activity {
     /** 面板里 &lt;input type=file&gt;（添加账号 → 导入）用的回调用；null = 没有待处理的选择。 */
     private android.webkit.ValueCallback<Uri[]> pendingFileCallback;
     private static final int REQ_PICK_FILE = 2001;
+
+    /** 落盘线程：导出可能几百 KB，别占主线程。 */
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
 
     /* ── 生命周期 ────────────────────────────────────────────────────── */
 
@@ -279,6 +291,31 @@ public class MainActivity extends Activity {
                     if (gear != null) gear.setVisibility(on ? View.GONE : View.VISIBLE);
                 });
             }
+
+            /**
+             * 保存面板导出的文件。WebView 对 blob: + &lt;a download&gt; 一律静默忽略
+             * （不弹任何提示，点起来像没反应），所以导出必须走这个桥：页面把 blob
+             * 读成 base64 交过来，原生这边写进「下载」目录。
+             */
+            @android.webkit.JavascriptInterface
+            public void saveFile(final String name, final String mime, final String b64) {
+                if (b64 == null || b64.isEmpty()) {
+                    toast("导出内容为空");
+                    return;
+                }
+                final String safeName = (name == null || name.trim().isEmpty())
+                        ? "wb2api-export.bin" : name.trim().replaceAll("[/\\\\:*?\"<>|]", "_");
+                final String type = (mime == null || mime.isEmpty()) ? "application/octet-stream" : mime;
+                io.execute(() -> {
+                    try {
+                        byte[] data = Base64.decode(b64, Base64.DEFAULT);
+                        String where = writeDownload(safeName, type, data);
+                        toast("已保存到 " + where);
+                    } catch (Exception e) {
+                        toast("保存失败：" + e.getMessage());
+                    }
+                });
+            }
         }, "Wb2ApiApp");
 
         w.setWebViewClient(new WebViewClient() {
@@ -360,9 +397,39 @@ public class MainActivity extends Activity {
         });
     }
 
+    /**
+     * 把导出的字节写进「下载」目录，返回给用户看的落点描述。
+     * Android 10+ 用 MediaStore（免存储权限）；更低版本回落到公共 Download 目录。
+     */
+    private String writeDownload(String name, String mime, byte[] data) throws Exception {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.Downloads.DISPLAY_NAME, name);
+            cv.put(MediaStore.Downloads.MIME_TYPE, mime);
+            cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+            cv.put(MediaStore.Downloads.IS_PENDING, 1);
+            Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+            if (uri == null) throw new IllegalStateException("系统下载目录不可用");
+            try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                if (os == null) throw new IllegalStateException("无法写入下载目录");
+                os.write(data);
+            }
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.Downloads.IS_PENDING, 0);
+            getContentResolver().update(uri, done, null, null);
+            return "下载/" + name;
+        }
+        File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+        if (!dir.exists() && !dir.mkdirs()) throw new IllegalStateException("下载目录不可用");
+        File out = new File(dir, name);
+        try (FileOutputStream fos = new FileOutputStream(out)) {
+            fos.write(data);
+        }
+        return out.getAbsolutePath();
+    }
+
     /** 本机回环的地址在 WebView 内加载，其余一律交给系统浏览器。 */
-    private boolean handleUrl(String url) {
-        Uri u = Uri.parse(url);
+    private boolean handleUrl(String url) {        Uri u = Uri.parse(url);
         String host = u.getHost();
         if (host == null
                 || "127.0.0.1".equals(host)
@@ -628,7 +695,8 @@ public class MainActivity extends Activity {
     /* ── 小工具 ──────────────────────────────────────────────────────── */
 
     private void toast(String msg) {
-        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+        // 线程安全：saveFile 在 io 线程里也会调用，Toast 必须回主线程。
+        runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show());
     }
 
     private static String join(java.util.List<String> lines) {
