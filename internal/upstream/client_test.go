@@ -75,6 +75,12 @@ func TestClassify(t *testing.T) {
 		{401, `Offline user session not found`, ErrSessionDead},
 		{401, `{"code":12153,"msg":"Offline user session not found"}`, ErrSessionDead},
 		{401, `{"code":9999,"msg":"bad token"}`, ErrClient},
+		// 网关层 401（APISIX/OpenResty 鉴权拒绝页，无业务信封）：token 被网关直接
+		// 拒绝 → 会话失效（同 12153）。此前落 ErrClient 喂连败计数，5 次后账号被
+		// 「连败降权」临时出池，界面看不出真实原因（需要重新登录）。
+		{401, `<html><head><title>401 Authorization Required</title></head><body><center><h1>401 Authorization Required</h1></center><hr><center>openresty</center></body></html>`, ErrSessionDead},
+		{401, ``, ErrSessionDead},
+		{401, `Unauthorized`, ErrSessionDead},
 		{500, `boom`, ErrServer},
 		{503, `unavailable`, ErrServer},
 		{200, ``, ErrNone},

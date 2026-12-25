@@ -627,6 +627,13 @@ func Classify(status int, body string) ErrKind {
 			return ErrSessionDead
 		}
 	}
+	// 网关层 401（APISIX/OpenResty 鉴权拒绝页、空体或纯文本，无业务信封）：上游
+	// 网关直接拒绝该 token，等价于会话失效。此前落通用 4xx 兜底成 ErrClient，被
+	// NoteFailures 计为连败 → 5 次后「连败降权」临时出池（界面看着像账号质量问题，
+	// 实为需要重新登录），还会在降权到期后反复撞 401。与 12153 同归 ErrSessionDead。
+	if status == http.StatusUnauthorized && !hasBusinessEnvelope(body) {
+		return ErrSessionDead
+	}
 	// WorkBuddy 11128 / 11140 的 msg 同为 "request illegal"，必须按业务码分流：
 	//   - 11128 = 通道校验失败（displayTips: 可能不是官方客户端发送）→ 账号健康，
 	//     不罚号。误判成 account_fault 会硬禁用正常账号（issue 1849 同款误伤）。

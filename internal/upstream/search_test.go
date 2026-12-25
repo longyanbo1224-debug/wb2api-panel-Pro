@@ -228,7 +228,9 @@ func TestSearchHTTPErrorClassified(t *testing.T) {
 		body   string
 		want   ErrKind
 	}{
-		{http.StatusUnauthorized, `<html>401 Authorization Required</html>`, ErrClient},
+		// 网关层 401（无业务信封的 HTML 鉴权拒绝页）：token 被网关直接拒绝，等价于
+		// 会话失效 → ErrSessionDead（禁用并提示重登），不再落 ErrClient 喂连败计数。
+		{http.StatusUnauthorized, `<html>401 Authorization Required</html>`, ErrSessionDead},
 		{http.StatusTooManyRequests, `{"code":429,"msg":"rate limit exceeded, will reset in 60s"}`, ErrSoftRate},
 		{http.StatusInternalServerError, `{"code":500,"msg":"internal error"}`, ErrServer},
 	}

@@ -530,6 +530,27 @@ func TestApplyErrorPolicyChannelRefusedDoesNotDisable(t *testing.T) {
 	}
 }
 
+// TestApplyErrorPolicyGateway401DisablesNotDegrades 网关层 401（APISIX/OpenResty 鉴权
+// 拒绝页，无业务信封）必须判成会话失效 → 直接禁用并提示重新登录；不得落 ErrClient
+// 经 NoteFailures 喂连败计数（5 次后界面只显示「连败降权」，掩盖真实的 token 吊销）。
+func TestApplyErrorPolicyGateway401DisablesNotDegrades(t *testing.T) {
+	body := `<html><head><title>401 Authorization Required</title></head><body><center><h1>401 Authorization Required</h1></center><hr><center>openresty</center></body></html>`
+	if got := upstream.Classify(401, body); got != upstream.ErrSessionDead {
+		t.Fatalf("Classify=%v want ErrSessionDead", got)
+	}
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	h := NewHandler(Config{Pool: p})
+	h.applyErrorPolicy("u1", upstream.ErrSessionDead, body, "glm-5.2", nil)
+	st, _ := p.Status("u1")
+	if !st.Disabled {
+		t.Fatalf("gateway 401 应禁用账号等待重登: %+v", st)
+	}
+	if st.ConsecutiveFails != 0 || !st.DegradeUntil.IsZero() {
+		t.Errorf("gateway 401 不得喂连败计数: consec=%d degrade_until=%v", st.ConsecutiveFails, st.DegradeUntil)
+	}
+}
+
 // TestNewHandlerSoftCooldownDefault 端到端：未注入 SoftCooldown 时基数回落到 600s（原为 60s）。
 func TestNewHandlerSoftCooldownDefault(t *testing.T) {
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {

@@ -1670,7 +1670,15 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		}
 		h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Time{}, "waf 403 block")
 	case upstream.ErrSessionDead:
-		h.cfg.Pool.Disable(uid, "12153 session dead")
+		// 12153（Offline user session not found）与网关层 401 无信封拒绝页（APISIX/
+		// OpenResty）同属会话失效：禁用并等待重新登录。后者此前判成 ErrClient，被
+		// NoteFailures 计为连败，5 次后只显示「连败降权」，掩盖了真实原因（token 已
+		// 被上游吊销，得重新扫码登录）。
+		if strings.Contains(body, "12153") || strings.Contains(body, "Offline user session") {
+			h.cfg.Pool.Disable(uid, "12153 session dead")
+		} else {
+			h.cfg.Pool.Disable(uid, "session dead at upstream (gateway 401) — re-login required")
+		}
 	case upstream.ErrNotFound:
 		// 404 短冷却（软冷却），防雪崩。固定 notFoundCooldown，不随 soft_rate 退避：
 		// 偶发路径缺失不是限流信号，不该按限流惩罚升级。
