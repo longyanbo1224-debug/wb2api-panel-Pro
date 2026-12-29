@@ -706,6 +706,9 @@ func restartRequiredFields(c *Config) []string {
 	// 之后不再读取——不在 livecfg 热快照里，也无法热改。此前漏列，导致面板改完
 	// 显示"已保存"却不提示需要重启，用户以为没生效（issue #102 附带发现 2）。
 	out = append(out, "upstream.user_agent")
+	// 设备令牌供给器与文件兜底在装配期接线（up.DeviceTokenFile + StartDeviceTokenSupplier），
+	// 面板改完必须重启才能切换令牌来源。
+	out = append(out, "upstream.device_token_file", "upstream.device_token_script")
 	// cn.chat_base 同样只在装配期写进 up.ChatBaseCN（请求路径并发读取，不做热改）。
 	out = append(out, "cn.chat_base")
 	if c.Upstash.URL != "" || c.Upstash.Token != "" {

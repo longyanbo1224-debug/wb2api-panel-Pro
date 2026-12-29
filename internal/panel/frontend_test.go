@@ -712,6 +712,54 @@ func TestConfigFormMatchesCFGMap(t *testing.T) {
 	if !names["request_client_info"] {
 		t.Error("配置表单缺「记录调用来源」开关（logging.request_client_info）")
 	}
+	// 设备令牌供给器两项必须在配置页可编辑/可清空（与后端 1.16.3 对齐）。
+	clearableLine := ""
+	for _, line := range strings.Split(js, "\n") {
+		if strings.Contains(line, "const CLEARABLE_CFG = new Set(") {
+			clearableLine = line
+			break
+		}
+	}
+	for _, k := range []string{"device_token_script", "device_token_file"} {
+		if !inMap(k) || !names[k] {
+			t.Errorf("配置页缺设备令牌字段 %q（CFG_MAP 或表单控件）", k)
+		}
+		if !strings.Contains(clearableLine, "'"+k+"'") {
+			t.Errorf("CLEARABLE_CFG 未包含可清空字段 %q", k)
+		}
+	}
+}
+
+// TestConfigDurationZeroAllowed 后端 time.ParseDuration("0") 合法，前端正则必须同口径放行，
+// 否则用户按输入框占位提示填 "0" 会被前端挡住保存。
+func TestConfigDurationZeroAllowed(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; duration regex test skipped")
+	}
+	f, err := os.CreateTemp(t.TempDir(), "dur-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := `const fs = require('fs');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const m = src.match(/const DURATION_RE = (\/.*\/[a-z]*);/);
+if (!m) throw new Error('DURATION_RE not found');
+const re = eval(m[1]);
+const out = ['0','0s','300ms','2h'].map(v => re.test(v)).concat(['abc','300','1x'].map(v => re.test(v)));
+process.stdout.write(JSON.stringify(out));`
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("duration regex node test failed: %v\n%s", err, out)
+	}
+	got := strings.TrimSpace(string(out))
+	if got != `[true,true,true,true,false,false,false]` {
+		t.Errorf("DURATION_RE results = %s want [true,true,true,true,false,false,false]", got)
+	}
 }
 
 // 同到期时间按面额降序；其余未用完包与零/负余额包分别聚合。
