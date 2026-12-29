@@ -29,7 +29,7 @@
 
 > 本节由本仓库维护者编写，面向使用者。**原版**指上游作者 [@linguo2625469](https://github.com/linguo2625469) 停止维护时的版本，即本 README 下半部分「原作者 README 原文」所描述的那个版本。
 > 下面按能力归类说明本仓库在原版之上新增与改进的内容，不逐版本罗列。
-> 版本号统一为 `v1.16.4`：网关版本与 Git 标签同号（手机端已暂停发布，后续不再随版本产出 APK）。
+> 版本号统一为 `v1.16.3`：网关版本与 Git 标签同号（手机端已暂停发布，后续不再随版本产出 APK）。
 > 所有新增配置项的默认值都与旧 `config.json` 兼容，替换二进制即可完成升级，无需改配置。
 
 ### 一、账号池与风控
@@ -160,7 +160,7 @@
 
 **改用电脑端**
 
-1. 从 [Releases](https://github.com/longyanbo1224-debug/wb2api-panel-Pro/releases) 下载对应平台的压缩包（如 Windows 的 `wb2api-panel-v1.16.4-windows-amd64.zip`），解压运行 `wb2api.exe`；
+1. 从 [Releases](https://github.com/longyanbo1224-debug/wb2api-panel-Pro/releases) 下载对应平台的压缩包（如 Windows 的 `wb2api-panel-v1.16.3-windows-amd64.zip`），解压运行 `wb2api.exe`；
 2. 打开面板 `http://127.0.0.1:7863/panel/` 添加账号并登录；
 3. 在配置页「设备风控头（X-Device-Token）」中把 `本机令牌刷新脚本` 指向本机 `scripts/refresh_device_token.cjs` 的绝对路径（`令牌文件兜底路径` 指向 `data/device_token`），保存后重启网关，即可每 5 分钟自动刷新设备令牌；
 4. 签到、成长任务、活跃上报、保活等定时任务都在电脑端面板内完成，无需再使用手机 App。
