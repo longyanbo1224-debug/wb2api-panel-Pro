@@ -183,6 +183,7 @@ if ($RepairCacheOnly) {
 Write-Host "============================================"
 Write-Host "  wb2api mobile - build"
 Write-Host "============================================"
+Write-Host "  NOTE: mobile (Android) is paused since 2026-12-29; use the desktop wb2api."
 Write-Host ""
 
 # ---- [1/5] Go ---------------------------------------------------------
@@ -244,8 +245,9 @@ Write-Host ("    engine built: " + (Get-Item $soPath).Length + " bytes")
 # ---- cache repair (cheap, runs before every build) --------------------
 if ($wantClean) {
     Write-Host "  cleaning Gradle caches ..."
-    # 必须先停守护进程：Windows 上 Gradle daemon 持有 transforms-4 里的 jar 句柄，
-    # 边删边跑会把缓存删成"索引还在、文件没了"的坏状态，下一次构建直接 metadata 读失败。
+    # Stop the daemon first: on Windows the Gradle daemon holds jar handles in
+    # transforms-4, so deleting while it runs leaves a broken cache (index present,
+    # files gone) and the next build fails reading metadata.
     $stopWrapper = Join-Path $Root 'mobile\gradlew.bat'
     if (Test-Path $stopWrapper) { & $stopWrapper --stop 2>$null | Out-Null }
     Repair-GradleCache
@@ -260,8 +262,9 @@ if ($wantClean) {
 }
 
 # ---- [5/5] Gradle -----------------------------------------------------
-# Gradle 会在旧 APK 上做增量重写：条目位置变化时把旧数据抹成 0，留下真实空洞
-# （产物可能 7.7MB，实际内容只有 3.9MB）。先删旧产物，让 packaging 从零写。
+# Gradle rewrites an old APK in place: when entry offsets move it zeroes the old
+# bytes and leaves real holes (a 7.7MB file with only 3.9MB of content). Delete
+# the old APK first so packaging writes it from scratch.
 $apkOutDir = Join-Path $Root 'mobile\app\build\outputs\apk'
 $apkOutDir = Join-Path $apkOutDir $apkDir
 if (Test-Path $apkOutDir) {
@@ -294,7 +297,7 @@ Write-Host "    gradle: $gradle"
 # Version: single source of truth is appVersion in cmd/server/main.go (e.g.
 # "1.16.1-panel"). Strip the suffix and inject it into Gradle so the desktop
 # engine and the APK can never drift apart.
-$appVersion = '1.16.3'
+$appVersion = '1.16.4'
 try {
     $mainGo = Get-Content (Join-Path $Root 'cmd\server\main.go') -Raw
     $m = [regex]::Match($mainGo, 'const\s+appVersion\s*=\s*"([^"]+)"')

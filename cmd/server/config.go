@@ -184,7 +184,7 @@ type Config struct {
 		DeviceTokenFile string `json:"device_token_file"`
 
 		// DeviceTokenScript 本机设备令牌刷新脚本路径（如 scripts/refresh_device_token.cjs）。
-		// 非空时网关每 4 分钟调用 `node <script> <device_token_file>` 获取官方 SDK 签发的
+		// 非空时网关每 5 分钟调用 `node <script> <device_token_file>` 获取官方 SDK 签发的
 		// 真实 X-Device-Token 并写入内存槽位；空 = 不启动供给器（Docker/Alpine 默认）。
 		DeviceTokenScript string `json:"device_token_script"`
 		// PassthroughIP 是否透传客户端 IP 给上游（默认 false，反代安全边界）。

@@ -19,8 +19,8 @@ import (
 )
 
 const (
-	// defaultDeviceTokenRefresh 内置供给器默认刷新周期（对齐官方端 5 分钟略快）。
-	defaultDeviceTokenRefresh = 4 * time.Minute
+	// defaultDeviceTokenRefresh 内置供给器默认刷新周期（与官方端 5 分钟软过期对齐）。
+	defaultDeviceTokenRefresh = 5 * time.Minute
 	deviceTokenScriptTimeout  = 60 * time.Second
 )
 

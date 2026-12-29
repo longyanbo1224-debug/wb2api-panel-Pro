@@ -1342,7 +1342,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
               <div class="cfg-grid">
                 <label class="fld cfg-wide"><span class="lb">本机令牌刷新脚本</span>
                   <input name="device_token_script" placeholder="留空 = 不启动内置供给器">
-                  <span class="hint">填 scripts/refresh_device_token.cjs 的绝对路径后，网关每 4 分钟调用本机官方 Turing SDK 刷新令牌（官方软过期 5 分钟），覆盖 chat / billing / refresh；需重启</span></label>
+                  <span class="hint">填 scripts/refresh_device_token.cjs 的绝对路径后，网关每 5 分钟调用本机官方 Turing SDK 刷新令牌（与官方软过期周期一致），覆盖 chat / billing / refresh；需重启</span></label>
                 <label class="fld cfg-wide"><span class="lb">令牌文件兜底路径</span>
                   <input name="device_token_file" placeholder="留空 = 不启用文件兜底">
                   <span class="hint">脚本写入的令牌文件路径（如 data/device_token），读取缓存 5 分钟、上限 4KB；需重启</span></label>

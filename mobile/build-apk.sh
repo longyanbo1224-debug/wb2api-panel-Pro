@@ -15,6 +15,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
+echo "NOTE: mobile (Android) is paused since 2026-12-29; use the desktop wb2api." >&2
 JNI="$ROOT/mobile/app/src/main/jniLibs/arm64-v8a"
 APK_DIR="$ROOT/mobile/app/build/outputs/apk"
 

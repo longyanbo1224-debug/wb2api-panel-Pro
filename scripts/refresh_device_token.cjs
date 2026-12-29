@@ -7,7 +7,7 @@
 // "Session has been revoked"。令牌由官方 Windows/macOS 原生模块 turing-sdk 向
 // tdid.m.qq.com 实时签发，格式 `v3:...`，长度约 1.2-1.3KB；官方端软过期 5 分钟、
 // 后台每 5 分钟刷新一次。网关配置 upstream.device_token_script 后由内置供给器每
-// 4 分钟自动调用本脚本；也可独立配合计划任务运行。
+// 5 分钟自动调用本脚本（与官方端软过期周期一致）；也可独立配合计划任务运行。
 //
 // 用法：
 //   node scripts/refresh_device_token.cjs [输出文件路径]
