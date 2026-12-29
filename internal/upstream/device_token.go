@@ -2,7 +2,7 @@
 //
 // 容器内无桌面端 Turing Shield SDK，无法像 Python fork（xiaofan6ya/converter.py）那样
 // 现取 token。这里提供另一条路径：宿主把桌面端生成的 device token 落 /app/data/device_token
-// （或任意挂载路径），网关定期读取注入。读取频率限 5 分钟一次缓存，>1KB 或读失败则忽略
+// （或任意挂载路径），网关定期读取注入。读取频率限 5 分钟一次缓存，>4KB 或读失败则忽略
 // （优雅降级不注入，不影响主流程）。
 package upstream
 
@@ -20,9 +20,10 @@ var errDeviceTokenTooLarge = errors.New("device token file too large")
 // 避免每次出站请求都 stat+read 文件。
 const deviceTokenFileTTL = 5 * time.Minute
 
-// deviceTokenFileMaxLen token 文件最大字节数。token 通常几百字节；超过 1KB
-// 视为异常（非 token 内容 / 文件被误用），忽略不注入。
-const deviceTokenFileMaxLen = 1024
+// deviceTokenFileMaxLen token 文件最大字节数。官方桌面端 Turing SDK 签发的
+// X-Device-Token 为 `v3:` 前缀、约 1.2–1.3KB 的串；放宽到 4KB 以容纳真实令牌，
+// 超过 4KB 视为异常（非 token 内容 / 文件被误用），忽略不注入。
+const deviceTokenFileMaxLen = 4096
 
 // deviceTokenFileCache 缓存 device token 文件读取结果（path → token+读取时刻）。
 type deviceTokenFileCache struct {
@@ -43,7 +44,7 @@ func readDeviceTokenFile(path string) string {
 	}
 	// 快路径：缓存命中且未过期，直接返回缓存值。注意全程持锁（defer Unlock）——
 	// 含 5 分钟一次的过期重读（锁内读文件）。调用频率极低（每 5min 最多一次
-	// 文件 IO，文件上限 1KB），锁内 IO 可接受；若未来出现 NFS 挂载 + 高并发的
+	// 文件 IO，文件上限 4KB），锁内 IO 可接受；若未来出现 NFS 挂载 + 高并发的
 	// 部署形态，再上 singleflight 包住重读段（YAGNI，现在不做）。
 	dtFileCache.mu.Lock()
 	defer dtFileCache.mu.Unlock()

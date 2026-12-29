@@ -182,6 +182,11 @@ type Config struct {
 		DeviceToken string `json:"device_token"`
 		// DeviceTokenFile device token 文件路径兜底（宿主落盘的桌面端 token，5 分钟读取缓存）。
 		DeviceTokenFile string `json:"device_token_file"`
+
+		// DeviceTokenScript 本机设备令牌刷新脚本路径（如 scripts/refresh_device_token.cjs）。
+		// 非空时网关每 4 分钟调用 `node <script> <device_token_file>` 获取官方 SDK 签发的
+		// 真实 X-Device-Token 并写入内存槽位；空 = 不启动供给器（Docker/Alpine 默认）。
+		DeviceTokenScript string `json:"device_token_script"`
 		// PassthroughIP 是否透传客户端 IP 给上游（默认 false，反代安全边界）。
 		PassthroughIP bool `json:"passthrough_ip"`
 		// RestrictionHoldSeconds 11140 风控连坐的按域暂停派发时长（秒），缺省 1800；
@@ -540,6 +545,9 @@ func applyEnv(c *Config) {
 	}
 	if v := os.Getenv("WB2A_DEVICE_TOKEN_FILE"); v != "" {
 		c.Upstream.DeviceTokenFile = v
+	}
+	if v := os.Getenv("WB2A_DEVICE_TOKEN_SCRIPT"); v != "" {
+		c.Upstream.DeviceTokenScript = v
 	}
 	if v := os.Getenv("WB2A_PASSTHROUGH_IP"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {

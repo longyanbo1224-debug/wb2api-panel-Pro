@@ -60,6 +60,7 @@
     "client_name": "",
     "device_token": "",
     "device_token_file": "",
+    "device_token_script": "",
     "passthrough_ip": false,
     "restriction_hold_seconds": 1800,
     "busy_wait_seconds": 60

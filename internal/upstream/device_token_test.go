@@ -54,6 +54,29 @@ func TestDeviceTokenInjected_WhenSet(t *testing.T) {
 	}
 }
 
+// TestDeviceTokenInjected_OnRefresh 官方 5.13.x 在 /auth/token/refresh 也带
+// X-Device-Token（token-refresh 场景），网关 refresh 路径必须同样注入。
+func TestDeviceTokenInjected_OnRefresh(t *testing.T) {
+	a := &auth.Auth{AccessToken: "at", RefreshToken: "rt", UID: "u1", DeviceToken: "tok-from-auth"}
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("X-Device-Token")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"code":0,"data":{"accessToken":"nat","refreshToken":"nrt"}}`))
+	}))
+	defer srv.Close()
+	c := &Client{
+		HTTP:       srv.Client(),
+		ChatBaseCN: srv.URL,
+	}
+	if err := c.RefreshToken(a); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if got != "tok-from-auth" {
+		t.Errorf("refresh X-Device-Token = %q want %q", got, "tok-from-auth")
+	}
+}
+
 // TestDeviceTokenNotInjected_WhenEmpty 所有来源皆空时不注入该头。
 func TestDeviceTokenNotInjected_WhenEmpty(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1"} // DeviceToken 空
@@ -137,11 +160,28 @@ func TestDeviceTokenFromConfigOrFile_Overrides(t *testing.T) {
 	}
 }
 
-// TestDeviceTokenFileTooLarge 文件超过 1KB 时忽略不注入。
+// TestDeviceTokenFileRealisticLength 真实 v3 令牌（约 1.2KB）可正常读取注入。
+func TestDeviceTokenFileRealisticLength(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "device_token")
+	realistic := "v3:" + strings.Repeat("A", 1203)
+	if err := os.WriteFile(fp, []byte(realistic+"\n"), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	save := resetDeviceTokenFileCache(fp)
+	defer save()
+	a := &auth.Auth{AccessToken: "at", UID: "u1"}
+	c := &Client{DeviceTokenFile: fp}
+	if tok := c.resolveDeviceToken(a); tok != realistic {
+		t.Errorf("resolveDeviceToken() len=%d want len=%d", len(tok), len(realistic))
+	}
+}
+
+// TestDeviceTokenFileTooLarge 文件超过 4KB 时忽略不注入。
 func TestDeviceTokenFileTooLarge(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "device_token")
-	if err := os.WriteFile(fp, []byte(strings.Repeat("x", 2048)), 0o600); err != nil {
+	if err := os.WriteFile(fp, []byte(strings.Repeat("x", 8192)), 0o600); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 	save := resetDeviceTokenFileCache(fp)
@@ -150,6 +190,31 @@ func TestDeviceTokenFileTooLarge(t *testing.T) {
 	c := &Client{DeviceTokenFile: fp}
 	if tok := c.resolveDeviceToken(a); tok != "" {
 		t.Errorf("resolveDeviceToken() = %q want empty (file too large)", tok)
+	}
+}
+
+// TestDeviceTokenSupplierSlot 内置供给器内存槽位优先于文件兜底。
+func TestDeviceTokenSupplierSlot(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "device_token")
+	if err := os.WriteFile(fp, []byte("tok-from-file"), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	save := resetDeviceTokenFileCache(fp)
+	defer save()
+	dtSlot.mu.Lock()
+	old := dtSlot.token
+	dtSlot.token = "tok-from-supplier"
+	dtSlot.mu.Unlock()
+	defer func() {
+		dtSlot.mu.Lock()
+		dtSlot.token = old
+		dtSlot.mu.Unlock()
+	}()
+	c := &Client{DeviceTokenFile: fp}
+	a := &auth.Auth{AccessToken: "at", UID: "u1"}
+	if got := c.resolveDeviceToken(a); got != "tok-from-supplier" {
+		t.Errorf("resolveDeviceToken() = %q want tok-from-supplier", got)
 	}
 }
 

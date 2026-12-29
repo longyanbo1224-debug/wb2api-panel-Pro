@@ -116,14 +116,18 @@ func (c *Client) billingUA(a *auth.Auth) string {
 }
 
 // resolveDeviceToken 解析本次请求的 X-Device-Token 取值。
-// 优先级：auth.Auth.DeviceToken（每号）> Client.DeviceToken（config 全局）> 文件兜底。
-// 三者皆空/读失败则返回空串（调用方不注入该头，优雅降级）。
+// 优先级：auth.Auth.DeviceToken（每号）> Client.DeviceToken（config 全局）>
+// 内置供给器内存槽位 > 文件兜底。
+// 皆空/读失败则返回空串（调用方不注入该头，优雅降级）。
 func (c *Client) resolveDeviceToken(a *auth.Auth) string {
 	if a != nil && a.DeviceToken != "" {
 		return a.DeviceToken
 	}
 	if c != nil && c.DeviceToken != "" {
 		return c.DeviceToken
+	}
+	if tok := suppliedDeviceToken(); tok != "" {
+		return tok
 	}
 	if c != nil && c.DeviceTokenFile != "" {
 		return readDeviceTokenFile(c.DeviceTokenFile)
@@ -437,4 +441,7 @@ func (c *Client) RefreshHeaders(req *http.Request, a *auth.Auth) {
 	}
 	// X-Auth-Refresh-Source 对齐官方客户端 refresh 渠道标识 "plugin"（D3）。
 	req.Header.Set("X-Auth-Refresh-Source", "plugin")
+	// 官方 5.13.x 出站头注入器显式匹配 /auth/token/refresh（token-refresh 场景，
+	// 3s 预算）并附 X-Device-Token；这里同样注入，避免刷新时缺设备风控头。
+	c.injectDeviceToken(req, a)
 }

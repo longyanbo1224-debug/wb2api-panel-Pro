@@ -40,7 +40,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.16.2"
+const appVersion = "1.16.3"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -201,6 +201,11 @@ func main() {
 	up.DeviceToken = cfg.Upstream.DeviceToken
 	up.DeviceTokenFile = cfg.Upstream.DeviceTokenFile
 	up.PassthroughIP = cfg.Upstream.PassthroughIP
+	// 本机 Windows 部署：内置令牌供给器定期调用官方 SDK 刷新 X-Device-Token。
+	if cfg.Upstream.DeviceTokenScript != "" {
+		upstream.StartDeviceTokenSupplier(cfg.Upstream.DeviceTokenScript, cfg.Upstream.DeviceTokenFile, 4*time.Minute)
+		log.Printf("device token supplier: 已启用（script=%s，每 4 分钟刷新）", cfg.Upstream.DeviceTokenScript)
+	}
 	// global realm 路由（config global 段）：上游侧开关（第一道闸）+ base 覆盖；
 	// auth 侧开关（auth.SetGlobalEnabled）是第二道闸，两者同 config global.enabled。
 	up.GlobalEnabled = cfg.Global.Enabled
